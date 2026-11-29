@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.WallpaperManager
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -31,6 +32,8 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
+import java.io.File
+import java.util.concurrent.Executors
 
 class ViewerActivity : ComponentActivity() {
     companion object {
@@ -47,11 +50,18 @@ class ViewerActivity : ComponentActivity() {
     private lateinit var btnFav: TextView
     private lateinit var btnEdit: TextView
     private var chromeVisible = true
+    private var pendingVaultFile: File? = null
+    private val viewerExecutor = Executors.newFixedThreadPool(2)
+    private val activeVideoViews = HashMap<Int, VideoView>()
 
     private val trashLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { res ->
         if (res.resultCode == RESULT_OK) {
+            if (pendingVaultFile != null) {
+                pendingVaultFile = null
+                Toast.makeText(this, R.string.vault_added, Toast.LENGTH_SHORT).show()
+            }
             val pos = pager.currentItem
             if (pos in items.indices) {
                 items.removeAt(pos)
@@ -64,6 +74,9 @@ class ViewerActivity : ComponentActivity() {
                     setResult(RESULT_OK)
                 }
             }
+        } else {
+            pendingVaultFile?.delete()
+            pendingVaultFile = null
         }
     }
 
@@ -121,6 +134,11 @@ class ViewerActivity : ComponentActivity() {
             registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
                 override fun onPageSelected(position: Int) {
                     updateHeader()
+                    activeVideoViews.forEach { (pos, vv) ->
+                        if (pos != position && vv.isPlaying) {
+                            vv.pause()
+                        }
+                    }
                 }
             })
         }
@@ -189,6 +207,22 @@ class ViewerActivity : ComponentActivity() {
 
         setContentView(root)
         updateHeader()
+    }
+
+    override fun onPause() {
+        activeVideoViews.values.forEach { vv ->
+            try { if (vv.isPlaying) vv.pause() } catch (_: Exception) { }
+        }
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        activeVideoViews.values.forEach { vv ->
+            try { vv.stopPlayback() } catch (_: Exception) { }
+        }
+        activeVideoViews.clear()
+        viewerExecutor.shutdownNow()
+        super.onDestroy()
     }
 
     private fun currentItem(): MediaItem? = items.getOrNull(pager.currentItem)
@@ -401,15 +435,16 @@ class ViewerActivity : ComponentActivity() {
                     getString(R.string.action_copy_to) -> pickAlbumAndTransfer(item, moveAfterCopy = false)
                     getString(R.string.compress_title) -> showCompressDialog(item, shareAfter = false)
                     getString(R.string.action_lock) -> {
-                        Thread {
-                            val ok = MediaRepo.moveToVault(this, item)
+                        if (viewerExecutor.isShutdown) return@setItems
+                        viewerExecutor.execute {
+                            val vaultFile = MediaRepo.moveToVault(this, item)
                             runOnUiThread {
-                                if (ok) {
-                                    Toast.makeText(this, R.string.vault_added, Toast.LENGTH_SHORT).show()
+                                if (vaultFile != null) {
+                                    pendingVaultFile = vaultFile
                                     trashCurrent()
                                 }
                             }
-                        }.start()
+                        }
                     }
                     getString(R.string.action_wallpaper) -> {
                         Thread {
@@ -493,7 +528,30 @@ class ViewerActivity : ComponentActivity() {
     }
 
     inner class ViewerAdapter : RecyclerView.Adapter<ViewerAdapter.VH>() {
-        inner class VH(val container: FrameLayout) : RecyclerView.ViewHolder(container)
+        inner class VH(val container: FrameLayout) : RecyclerView.ViewHolder(container) {
+            var ownedBitmap: Bitmap? = null
+            var boundPosition: Int = -1
+            var videoView: VideoView? = null
+            var handler: Handler? = null
+
+            fun cleanup() {
+                handler?.removeCallbacksAndMessages(null)
+                handler = null
+                videoView?.let { vv ->
+                    try { vv.stopPlayback() } catch (_: Exception) { }
+                }
+                videoView = null
+                if (boundPosition >= 0) {
+                    activeVideoViews.remove(boundPosition)
+                    boundPosition = -1
+                }
+                container.removeAllViews()
+                ownedBitmap?.let { bmp ->
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+                ownedBitmap = null
+            }
+        }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
             val box = FrameLayout(parent.context).apply {
@@ -505,14 +563,29 @@ class ViewerActivity : ComponentActivity() {
 
         override fun getItemCount(): Int = items.size
 
+        override fun onViewRecycled(holder: VH) {
+            holder.cleanup()
+            super.onViewRecycled(holder)
+        }
+
+        override fun onViewDetachedFromWindow(holder: VH) {
+            holder.videoView?.let { vv ->
+                try { if (vv.isPlaying) vv.pause() } catch (_: Exception) { }
+            }
+            super.onViewDetachedFromWindow(holder)
+        }
+
         @SuppressLint("ClickableViewAccessibility")
         override fun onBindViewHolder(holder: VH, position: Int) {
+            holder.cleanup()
+            holder.boundPosition = position
             val item = items[position]
-            holder.container.removeAllViews()
+            holder.container.tag = item.id
             if (item.isVideo) {
                 val ctx = holder.container.context
                 val dp = ctx.resources.displayMetrics.density
                 val handler = Handler(Looper.getMainLooper())
+                holder.handler = handler
                 var mediaPlayer: MediaPlayer? = null
                 var isMuted = false
                 val speeds = floatArrayOf(0.5f, 1.0f, 1.5f, 2.0f)
@@ -522,6 +595,8 @@ class ViewerActivity : ComponentActivity() {
                 val vv = VideoView(ctx).apply {
                     setVideoURI(item.uri)
                 }
+                holder.videoView = vv
+                activeVideoViews[position] = vv
                 holder.container.addView(vv, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
 
                 val seekToast = TextView(ctx).apply {
@@ -684,14 +759,21 @@ class ViewerActivity : ComponentActivity() {
                     zv.setImageBitmap(thumb)
                 }
                 holder.container.addView(zv, FrameLayout.LayoutParams(-1, -1))
-                Thread {
-                    val bmp = MediaRepo.decodeSampledBitmap(this@ViewerActivity, item.uri)
-                    runOnUiThread {
-                        if (bmp != null) {
-                            zv.setImageBitmap(bmp)
+                if (!viewerExecutor.isShutdown) {
+                    viewerExecutor.execute {
+                        val bmp = MediaRepo.decodeSampledBitmap(this@ViewerActivity, item.uri)
+                        runOnUiThread {
+                            if (bmp != null) {
+                                if (holder.container.tag == item.id && !isFinishing && !isDestroyed) {
+                                    holder.ownedBitmap = bmp
+                                    zv.setImageBitmap(bmp)
+                                } else {
+                                    bmp.recycle()
+                                }
+                            }
                         }
                     }
-                }.start()
+                }
             }
         }
     }

@@ -22,6 +22,7 @@
     <string name="vault_empty">الخزنة فارغة. يمكنك إخفاء الصور من العارض.</string>
     <string name="vault_added">تم النقل إلى الخزنة الخاصة</string>
     <string name="vault_restored">تمت الاستعادة من الخزنة</string>
+    <string name="vault_delete">حذف</string>
     <string name="action_share">مشاركة</string>
     <string name="action_edit">تعديل</string>
     <string name="action_info">التفاصيل</string>
