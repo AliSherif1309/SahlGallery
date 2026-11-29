@@ -53,8 +53,8 @@ class TrashActivity : ComponentActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bg)
-            fitsSystemWindows = true
         }
+        SahlCore.applySafeInsets(root)
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL

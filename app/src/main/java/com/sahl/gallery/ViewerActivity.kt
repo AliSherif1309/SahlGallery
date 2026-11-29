@@ -149,7 +149,7 @@ class ViewerActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.argb(150, 0, 0, 0))
-            setPadding((12 * dp).toInt(), (36 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+            setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
         }
         topBar.addView(TextView(this).apply {
             text = "←"
@@ -180,7 +180,7 @@ class ViewerActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setBackgroundColor(Color.argb(160, 0, 0, 0))
-            setPadding((8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt(), (24 * dp).toInt())
+            setPadding((8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt())
         }
         fun actionBtn(label: String, onClick: () -> Unit) = TextView(this).apply {
             text = label
@@ -204,6 +204,13 @@ class ViewerActivity : ComponentActivity() {
         bottomBar.addView(btnInfo)
         bottomBar.addView(btnDelete)
         root.addView(bottomBar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val ins = insets.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout())
+            topBar.setPadding((12 * dp).toInt() + ins.left, (10 * dp).toInt() + ins.top, (12 * dp).toInt() + ins.right, (10 * dp).toInt())
+            bottomBar.setPadding((8 * dp).toInt() + ins.left, (10 * dp).toInt(), (8 * dp).toInt() + ins.right, (10 * dp).toInt() + ins.bottom)
+            insets
+        }
+        root.requestApplyInsets()
 
         setContentView(root)
         updateHeader()
