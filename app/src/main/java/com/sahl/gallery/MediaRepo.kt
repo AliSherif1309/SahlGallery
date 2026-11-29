@@ -82,6 +82,9 @@ object MediaRepo {
         thumbCache.evictAll()
     }
 
+    fun resolveEffectiveDateSec(dateTakenMs: Long, dateAddedSec: Long): Long =
+        if (dateTakenMs > 0L) dateTakenMs / 1000L else dateAddedSec
+
     fun loadAllMedia(context: Context, includeHidden: Boolean = false): List<MediaItem> {
         val list = ArrayList<MediaItem>(256)
         val projection = arrayOf(
@@ -90,6 +93,7 @@ object MediaRepo {
             MediaStore.MediaColumns.DISPLAY_NAME,
             MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
             MediaStore.MediaColumns.DATE_ADDED,
+            MediaStore.MediaColumns.DATE_TAKEN,
             MediaStore.MediaColumns.SIZE,
             MediaStore.Video.VideoColumns.DURATION,
             MediaStore.MediaColumns.MIME_TYPE,
@@ -113,6 +117,7 @@ object MediaRepo {
                 val iName = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
                 val iBucket = c.getColumnIndexOrThrow(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
                 val iDate = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
+                val iTaken = c.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN)
                 val iSize = c.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
                 val iDur = c.getColumnIndexOrThrow(MediaStore.Video.VideoColumns.DURATION)
                 val iMime = c.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
@@ -126,13 +131,15 @@ object MediaRepo {
                     val isVideo = type == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
                     val baseUri = if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
                     val uri = ContentUris.withAppendedId(baseUri, id)
+                    val takenMs = if (iTaken >= 0) c.getLong(iTaken) else 0L
+                    val effectiveDateSec = resolveEffectiveDateSec(takenMs, c.getLong(iDate))
                     list.add(
                         MediaItem(
                             id = id,
                             uriString = uri.toString(),
                             name = c.getString(iName) ?: "media",
                             bucket = c.getString(iBucket) ?: "Other",
-                            dateAddedSec = c.getLong(iDate),
+                            dateAddedSec = effectiveDateSec,
                             sizeBytes = c.getLong(iSize),
                             durationMs = if (isVideo) c.getLong(iDur) else 0L,
                             isVideo = isVideo,
@@ -142,6 +149,7 @@ object MediaRepo {
                 }
             }
         } catch (_: Exception) { }
+        list.sortByDescending { it.dateAddedSec }
         return list
     }
 
@@ -528,16 +536,16 @@ object MediaRepo {
     fun listVaultFiles(context: Context): List<File> =
         vaultDir(context).listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: emptyList()
 
-    fun moveToVault(context: Context, item: MediaItem): Boolean {
+    fun moveToVault(context: Context, item: MediaItem): File? {
         return try {
             val ext = item.name.substringAfterLast('.', if (item.isVideo) "mp4" else "jpg")
             val dest = File(vaultDir(context), "VAULT_${System.currentTimeMillis()}.$ext")
             context.contentResolver.openInputStream(item.uri)?.use { input ->
                 dest.outputStream().use { output -> input.copyTo(output) }
-            } ?: return false
-            true
+            } ?: return null
+            dest
         } catch (_: Exception) {
-            false
+            null
         }
     }
 

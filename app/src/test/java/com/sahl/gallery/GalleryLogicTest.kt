@@ -169,4 +169,10 @@ class GalleryLogicTest {
         )
         assertEquals(2L, ordered[0].id)
     }
+
+    @Test
+    fun effectiveDatePrefersDateTakenOverDateAdded() {
+        assertEquals(1700000000L, MediaRepo.resolveEffectiveDateSec(1700000000_000L, 1750000000L))
+        assertEquals(1750000000L, MediaRepo.resolveEffectiveDateSec(0L, 1750000000L))
+    }
 }
