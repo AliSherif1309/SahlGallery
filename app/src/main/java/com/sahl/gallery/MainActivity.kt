@@ -27,8 +27,10 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -47,6 +49,9 @@ class MainActivity : ComponentActivity() {
     private var visibleMedia: List<MediaItem> = emptyList()
     private var favorites: Set<Long> = emptySet()
     private var pinnedAlbums: MutableSet<String> = mutableSetOf()
+    private var excludedAlbums: MutableSet<String> = mutableSetOf()
+    private var trashedCount: Int = 0
+    private var memoriesDismissed: Boolean = false
 
     private var activeTab = 0 // 0 = Photos, 1 = Albums, 2 = Search
     private var activeAlbum: String? = null
@@ -78,10 +83,13 @@ class MainActivity : ComponentActivity() {
         }
     }
     private lateinit var selectionCountText: TextView
+    private lateinit var btnSelPdf: TextView
+    private lateinit var btnSelCollage: TextView
     private lateinit var searchBarContainer: LinearLayout
     private lateinit var searchInput: EditText
     private lateinit var filterRow: LinearLayout
     private lateinit var recycler: RecyclerView
+    private lateinit var dateScrubber: FastDateScrubberView
     private lateinit var emptyText: TextView
 
     private lateinit var tabPhotos: TextView
@@ -289,46 +297,48 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(accent)
-            setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
+            setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt())
             visibility = View.GONE
         }
         selectionCountText = TextView(this).apply {
-            textSize = 15f
+            textSize = 14.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            setPadding(0, 0, (10 * dp).toInt(), 0)
         }
-        val btnSelShare = TextView(this).apply {
-            text = "↗ ${getString(R.string.action_share)}"
-            textSize = 14f
+        fun selBtn(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
-            setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
-            setOnClickListener { shareSelected() }
+            setPadding((9 * dp).toInt(), (5 * dp).toInt(), (9 * dp).toInt(), (5 * dp).toInt())
+            setOnClickListener { onClick() }
         }
-        val btnSelDelete = TextView(this).apply {
-            text = "${getString(R.string.action_delete)}"
-            textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
-            setOnClickListener { trashSelected() }
+        val btnSelMoveCopy = selBtn("📁 ${getString(R.string.action_move_to)}") { moveOrCopySelected() }
+        btnSelPdf = selBtn("📄 PDF") { exportPdfSelected() }
+        btnSelCollage = selBtn("🖼 ${getString(R.string.create_collage)}") { createCollageSelected() }
+        val btnSelShare = selBtn("↗ ${getString(R.string.action_share)}") { shareSelected() }
+        val btnSelDelete = selBtn(getString(R.string.action_delete)) { trashSelected() }
+        val btnSelClear = selBtn("✕") {
+            selectedIds.clear()
+            updateSelectionBar()
+            recycler.adapter?.notifyDataSetChanged()
         }
-        val btnSelClear = TextView(this).apply {
-            text = "✕"
-            textSize = 18f
-            setTextColor(Color.WHITE)
-            setPadding((10 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
-            setOnClickListener {
-                selectedIds.clear()
-                updateSelectionBar()
-                recycler.adapter?.notifyDataSetChanged()
-            }
+        val selRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-        selectionBar.addView(selectionCountText)
-        selectionBar.addView(btnSelShare)
-        selectionBar.addView(btnSelDelete)
-        selectionBar.addView(btnSelClear)
+        selRow.addView(selectionCountText)
+        selRow.addView(btnSelMoveCopy)
+        selRow.addView(btnSelPdf)
+        selRow.addView(btnSelCollage)
+        selRow.addView(btnSelShare)
+        selRow.addView(btnSelDelete)
+        selRow.addView(btnSelClear)
+        selectionBar.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(selRow)
+        }, LinearLayout.LayoutParams(-1, -2))
         col.addView(selectionBar)
 
         // Search + Filter Container
@@ -422,8 +432,39 @@ class MainActivity : ComponentActivity() {
                 scaleDetector.onTouchEvent(event)
                 false
             }
+            addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                    val lm = rv.layoutManager as? GridLayoutManager ?: return
+                    val total = timelineEntries.size
+                    if (total > 1) {
+                        val first = lm.findFirstVisibleItemPosition().coerceAtLeast(0)
+                        dateScrubber.setThumbFraction(first.toFloat() / (total - 1).toFloat())
+                    }
+                }
+            })
         }
-        col.addView(recycler, LinearLayout.LayoutParams(-1, 0, 1f))
+        dateScrubber = FastDateScrubberView(this).apply {
+            visibility = View.GONE
+            onScrubFraction = { fraction, _ ->
+                if (timelineEntries.isNotEmpty()) {
+                    val pos = (fraction * (timelineEntries.size - 1)).toInt().coerceIn(0, timelineEntries.size - 1)
+                    (recycler.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(pos, 0)
+                    val sec = when (val e = timelineEntries[pos]) {
+                        is TimelineEntry.Item -> e.media.dateAddedSec
+                        is TimelineEntry.Header -> visibleMedia.firstOrNull()?.dateAddedSec ?: 0L
+                        is TimelineEntry.Memories -> e.items.firstOrNull()?.dateAddedSec ?: 0L
+                    }
+                    if (sec > 0L) {
+                        label = java.text.SimpleDateFormat("MMM yyyy", java.util.Locale.getDefault())
+                            .format(java.util.Date(sec * 1000L))
+                    }
+                }
+            }
+        }
+        val recyclerWrap = FrameLayout(this)
+        recyclerWrap.addView(recycler, FrameLayout.LayoutParams(-1, -1))
+        recyclerWrap.addView(dateScrubber, FrameLayout.LayoutParams((44 * dp).toInt(), -1, Gravity.END))
+        col.addView(recyclerWrap, LinearLayout.LayoutParams(-1, 0, 1f))
 
         // Bottom Navigation Bar
         val bottomBar = LinearLayout(this).apply {
@@ -527,7 +568,10 @@ class MainActivity : ComponentActivity() {
         if (!inAlbumsGrid) {
             lm.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int): Int =
-                    if (timelineEntries.getOrNull(position) is TimelineEntry.Header) cols else 1
+                    when (timelineEntries.getOrNull(position)) {
+                        is TimelineEntry.Header, is TimelineEntry.Memories -> cols
+                        else -> 1
+                    }
             }
         }
         recycler.layoutManager = lm
@@ -540,15 +584,22 @@ class MainActivity : ComponentActivity() {
             val loaded = MediaRepo.loadAllMedia(this, includeHidden = showHidden)
             val favs = MediaRepo.getFavorites(this)
             val pinned = MediaRepo.getPinnedAlbums(this)
+            val excluded = MediaRepo.getExcludedAlbums(this).toMutableSet()
+            val trashed = MediaRepo.loadTrashedMedia(this).size
             val builtAlbums = MediaRepo.sortAlbums(MediaRepo.buildAlbums(loaded), albumSort, pinned)
             runOnUiThread {
-                if (loaded == allItems && favs == favorites && pinned == pinnedAlbums && allItems.isNotEmpty()) {
+                if (loaded == allItems && favs == favorites && pinned == pinnedAlbums &&
+                    excluded == excludedAlbums && trashed == trashedCount && allItems.isNotEmpty()
+                ) {
                     return@runOnUiThread
                 }
                 allItems = loaded
                 favorites = favs
                 pinnedAlbums = pinned
+                excludedAlbums = excluded
+                trashedCount = trashed
                 albums = builtAlbums
+                ViewerActivity.knownAlbumNames = builtAlbums.map { it.name }
                 refreshDisplay()
             }
         }
@@ -612,6 +663,7 @@ class MainActivity : ComponentActivity() {
 
         if (activeTab == 1 && activeAlbum == null) {
             emptyText.visibility = View.GONE
+            dateScrubber.visibility = View.GONE
             albums = MediaRepo.sortAlbums(albums, albumSort, pinnedAlbums)
             if (recycler.adapter is AlbumAdapter) {
                 recycler.adapter?.notifyDataSetChanged()
@@ -626,15 +678,34 @@ class MainActivity : ComponentActivity() {
             activeAlbum == getString(R.string.favorites_album) -> allItems.filter { favorites.contains(it.id) }
             activeAlbum != null -> allItems.filter { it.bucket == activeAlbum }
             activeTab == 2 -> MediaRepo.filterItems(allItems, activeFilter, searchQuery, favorites)
-            else -> allItems
+            else -> MediaRepo.filterOutExcluded(allItems, excludedAlbums)
         }
 
         val sorted = MediaRepo.sortMedia(rawSource, photoSort)
         visibleMedia = sorted
-        timelineEntries = if (photoSort == PhotoSort.NEWEST || photoSort == PhotoSort.OLDEST) {
+        val grouped = if (photoSort == PhotoSort.NEWEST || photoSort == PhotoSort.OLDEST) {
             MediaRepo.groupByDate(sorted, getString(R.string.today), getString(R.string.yesterday))
         } else {
             sorted.map { TimelineEntry.Item(it) }
+        }
+        val entries = ArrayList<TimelineEntry>(grouped.size + 1)
+        if (activeTab == 0 && activeAlbum == null && !memoriesDismissed) {
+            val memories = MediaRepo.findOnThisDay(sorted)
+            if (memories.isNotEmpty()) {
+                val cal = java.util.Calendar.getInstance()
+                val curY = cal.get(java.util.Calendar.YEAR)
+                cal.timeInMillis = memories.first().dateAddedSec * 1000L
+                val yrs = (curY - cal.get(java.util.Calendar.YEAR)).coerceAtLeast(1)
+                entries.add(TimelineEntry.Memories(memories, getString(R.string.years_ago, yrs)))
+            }
+        }
+        entries.addAll(grouped)
+        timelineEntries = entries
+
+        dateScrubber.visibility = if (activeTab == 0 && (photoSort == PhotoSort.NEWEST || photoSort == PhotoSort.OLDEST) && sorted.size > 30) {
+            View.VISIBLE
+        } else {
+            View.GONE
         }
         emptyText.visibility = if (timelineEntries.isEmpty()) View.VISIBLE else View.GONE
         if (recycler.adapter is TimelineAdapter) {
@@ -650,7 +721,182 @@ class MainActivity : ComponentActivity() {
         } else {
             selectionBar.visibility = View.VISIBLE
             selectionCountText.text = getString(R.string.selected_count, selectedIds.size)
+            val selImgs = visibleMedia.count { selectedIds.contains(it.id) && !it.isVideo }
+            btnSelPdf.visibility = if (selImgs >= 1) View.VISIBLE else View.GONE
+            btnSelCollage.visibility = if (selImgs in 2..4) View.VISIBLE else View.GONE
         }
+    }
+
+    private fun selectedMediaList(): List<MediaItem> =
+        selectedIds.mapNotNull { id -> visibleMedia.firstOrNull { it.id == id } }
+
+    private fun moveOrCopySelected() {
+        val items = selectedMediaList()
+        if (items.isEmpty()) return
+        val actions = arrayOf(getString(R.string.action_move_to), getString(R.string.action_copy_to))
+        AlertDialog.Builder(this)
+            .setItems(actions) { _, actIdx ->
+                val move = actIdx == 0
+                val existing = (albums.map { it.name } + listOf("SahlGallery", "Camera", "Pictures"))
+                    .distinct()
+                    .filter { it.isNotBlank() }
+                val choices = existing + getString(R.string.new_album)
+                AlertDialog.Builder(this)
+                    .setTitle(actions[actIdx])
+                    .setItems(choices.toTypedArray()) { _, idx ->
+                        if (idx == choices.lastIndex) {
+                            val input = EditText(this).apply { hint = getString(R.string.new_album_hint) }
+                            AlertDialog.Builder(this)
+                                .setTitle(R.string.new_album)
+                                .setView(input)
+                                .setPositiveButton(android.R.string.ok) { _, _ ->
+                                    val name = input.text.toString().trim()
+                                    if (name.isNotEmpty()) executeBatchTransfer(items, name, move)
+                                }
+                                .setNegativeButton(android.R.string.cancel, null)
+                                .show()
+                        } else {
+                            executeBatchTransfer(items, choices[idx], move)
+                        }
+                    }.show()
+            }.show()
+    }
+
+    private fun executeBatchTransfer(items: List<MediaItem>, targetAlbum: String, move: Boolean) {
+        Thread {
+            val succeededUris = ArrayList<Uri>()
+            for (item in items) {
+                if (MediaRepo.copyToAlbum(this, item, targetAlbum) != null) {
+                    succeededUris.add(item.uri)
+                }
+            }
+            runOnUiThread {
+                selectedIds.clear()
+                updateSelectionBar()
+                if (succeededUris.isNotEmpty()) {
+                    if (move) {
+                        Toast.makeText(this, getString(R.string.moved_to_album, targetAlbum), Toast.LENGTH_SHORT).show()
+                        try {
+                            val pi = MediaStore.createTrashRequest(contentResolver, succeededUris, true)
+                            trashLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+                        } catch (_: Exception) { reloadMedia() }
+                    } else {
+                        Toast.makeText(this, getString(R.string.copied_to_album, targetAlbum), Toast.LENGTH_SHORT).show()
+                        reloadMedia()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun exportPdfSelected() {
+        val pages = selectedMediaList().filter { !it.isVideo }.toMutableList()
+        if (pages.isEmpty()) return
+        val dp = resources.displayMetrics.density
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
+        }
+        fun rebuildList() {
+            list.removeAllViews()
+            pages.forEachIndexed { idx, item ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+                }
+                row.addView(TextView(this).apply {
+                    text = "${idx + 1}. ${item.name}"
+                    textSize = 13.5f
+                    maxLines = 1
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                })
+                row.addView(TextView(this).apply {
+                    text = "▲"
+                    setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+                    setOnClickListener {
+                        if (idx > 0) {
+                            pages.add(idx - 1, pages.removeAt(idx))
+                            rebuildList()
+                        }
+                    }
+                })
+                row.addView(TextView(this).apply {
+                    text = "▼"
+                    setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+                    setOnClickListener {
+                        if (idx < pages.lastIndex) {
+                            pages.add(idx + 1, pages.removeAt(idx))
+                            rebuildList()
+                        }
+                    }
+                })
+                list.addView(row)
+            }
+        }
+        rebuildList()
+
+        fun doExport(a4: Boolean) {
+            Thread {
+                val uri = PdfAndCollageHelper.exportPhotosToPdf(this, pages, a4)
+                runOnUiThread {
+                    selectedIds.clear()
+                    updateSelectionBar()
+                    recycler.adapter?.notifyDataSetChanged()
+                    if (uri != null) {
+                        AlertDialog.Builder(this)
+                            .setTitle(R.string.export_pdf)
+                            .setMessage(R.string.pdf_exported)
+                            .setPositiveButton(R.string.open_sahl_pdf) { _, _ ->
+                                PdfAndCollageHelper.openPdfInSahlPdf(this, uri)
+                            }
+                            .setNeutralButton(R.string.action_share) { _, _ ->
+                                MediaRepo.shareUri(this, uri, "application/pdf")
+                            }
+                            .setNegativeButton(android.R.string.ok, null)
+                            .show()
+                    }
+                }
+            }.start()
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(R.string.export_pdf)
+            .setView(ScrollView(this).apply { addView(list) })
+            .setPositiveButton(R.string.pdf_a4) { _, _ -> doExport(true) }
+            .setNeutralButton(R.string.pdf_fit) { _, _ -> doExport(false) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun createCollageSelected() {
+        val imgs = selectedMediaList().filter { !it.isVideo }.take(4)
+        if (imgs.size < 2) return
+        val options = when (imgs.size) {
+            2 -> listOf(
+                getString(R.string.collage_id) to CollageLayout.FRONT_BACK_ID,
+                getString(R.string.collage_side_by_side) to CollageLayout.SIDE_BY_SIDE,
+                getString(R.string.collage_top_bottom) to CollageLayout.TOP_BOTTOM
+            )
+            3 -> listOf(getString(R.string.collage_grid) to CollageLayout.GRID_3)
+            else -> listOf(getString(R.string.collage_grid) to CollageLayout.GRID_2X2)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.create_collage)
+            .setItems(options.map { it.first }.toTypedArray()) { _, idx ->
+                val layout = options[idx].second
+                Thread {
+                    val uri = PdfAndCollageHelper.createCollage(this, imgs, layout)
+                    runOnUiThread {
+                        selectedIds.clear()
+                        updateSelectionBar()
+                        reloadMedia()
+                        if (uri != null) {
+                            Toast.makeText(this, R.string.collage_saved, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }.start()
+            }.show()
     }
 
     private fun shareSelected() {
@@ -670,24 +916,76 @@ class MainActivity : ComponentActivity() {
     inner class TimelineAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         private val TYPE_HEADER = 0
         private val TYPE_ITEM = 1
+        private val TYPE_MEMORIES = 2
 
         init {
             setHasStableIds(true)
         }
 
         override fun getItemId(position: Int): Long = when (val e = timelineEntries[position]) {
+            is TimelineEntry.Memories -> -99999L
             is TimelineEntry.Header -> -e.title.hashCode().toLong() - 1L
             is TimelineEntry.Item -> e.media.id
         }
 
         inner class HeaderVH(val tv: TextView) : RecyclerView.ViewHolder(tv)
+        inner class MemoriesVH(val card: LinearLayout, val img: ImageView, val title: TextView, val sub: TextView, val close: TextView) : RecyclerView.ViewHolder(card)
         inner class ItemVH(val box: FrameLayout, val img: ImageView, val badge: TextView, val check: TextView) : RecyclerView.ViewHolder(box)
 
-        override fun getItemViewType(position: Int): Int =
-            if (timelineEntries[position] is TimelineEntry.Header) TYPE_HEADER else TYPE_ITEM
+        override fun getItemViewType(position: Int): Int = when (timelineEntries[position]) {
+            is TimelineEntry.Memories -> TYPE_MEMORIES
+            is TimelineEntry.Header -> TYPE_HEADER
+            is TimelineEntry.Item -> TYPE_ITEM
+        }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
             val dp = resources.displayMetrics.density
+            if (viewType == TYPE_MEMORIES) {
+                val cardBg = if (dark) Color.parseColor("#182822") else Color.parseColor("#E6F4EE")
+                val textPrimary = if (dark) Color.WHITE else Color.parseColor("#111C18")
+                val card = LinearLayout(parent.context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = GradientDrawable().apply {
+                        setColor(cardBg)
+                        cornerRadius = 16 * dp
+                    }
+                    setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                    layoutParams = ViewGroup.MarginLayoutParams(-1, -2).apply {
+                        val m = (10 * dp).toInt()
+                        setMargins(m, m, m, (4 * dp).toInt())
+                    }
+                }
+                val img = ImageView(parent.context).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    layoutParams = LinearLayout.LayoutParams((56 * dp).toInt(), (56 * dp).toInt())
+                }
+                val colText = LinearLayout(parent.context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = (12 * dp).toInt() }
+                }
+                val title = TextView(parent.context).apply {
+                    textSize = 15f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(textPrimary)
+                }
+                val sub = TextView(parent.context).apply {
+                    textSize = 12.5f
+                    setTextColor(Color.parseColor("#0E6B4E"))
+                }
+                val close = TextView(parent.context).apply {
+                    text = "✕"
+                    textSize = 16f
+                    setTextColor(Color.GRAY)
+                    setPadding((8 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
+                }
+                colText.addView(title)
+                colText.addView(sub)
+                card.addView(img)
+                card.addView(colText)
+                card.addView(close)
+                return MemoriesVH(card, img, title, sub, close)
+            }
             if (viewType == TYPE_HEADER) {
                 val tv = TextView(parent.context).apply {
                     textSize = 14f
@@ -740,6 +1038,24 @@ class MainActivity : ComponentActivity() {
 
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
             val entry = timelineEntries[position]
+            if (holder is MemoriesVH && entry is TimelineEntry.Memories) {
+                holder.title.text = "✨ ${getString(R.string.on_this_day)}"
+                holder.sub.text = "${entry.yearsAgoText} · ${entry.items.size}"
+                val cover = entry.items.first()
+                holder.img.tag = cover.id
+                MediaRepo.loadThumbnailAsync(this@MainActivity, cover) { id, bmp ->
+                    if (holder.img.tag == id && bmp != null) holder.img.post { holder.img.setImageBitmap(bmp) }
+                }
+                holder.card.setOnClickListener {
+                    ViewerActivity.pendingItems = entry.items
+                    viewerLauncher.launch(Intent(this@MainActivity, ViewerActivity::class.java).putExtra("index", 0))
+                }
+                holder.close.setOnClickListener {
+                    memoriesDismissed = true
+                    refreshDisplay()
+                }
+                return
+            }
             if (holder is HeaderVH && entry is TimelineEntry.Header) {
                 holder.tv.text = entry.title
                 return
@@ -852,7 +1168,7 @@ class MainActivity : ComponentActivity() {
 
         override fun getItemCount(): Int {
             val list = displayedAlbums()
-            return if (searchQuery.trim().isEmpty()) list.size + 3 else list.size
+            return if (searchQuery.trim().isEmpty()) list.size + 4 else list.size
         }
 
         override fun onBindViewHolder(holder: VH, position: Int) {
@@ -901,11 +1217,21 @@ class MainActivity : ComponentActivity() {
                 }
                 return
             }
+            if (qEmpty && position == 3) {
+                holder.img.setImageBitmap(null)
+                holder.title.text = "🗑 ${getString(R.string.trash_title)}"
+                holder.count.text = trashedCount.toString()
+                holder.card.setOnClickListener {
+                    viewerLauncher.launch(Intent(this@MainActivity, TrashActivity::class.java))
+                }
+                return
+            }
             val list = displayedAlbums()
-            val album = list[if (qEmpty) position - 3 else position]
+            val album = list[if (qEmpty) position - 4 else position]
             val isPinned = pinnedAlbums.contains(album.name)
+            val isExcluded = excludedAlbums.contains(album.name)
             holder.title.text = if (isPinned) "📌 ${album.name}" else album.name
-            holder.count.text = album.count.toString()
+            holder.count.text = if (isExcluded) "${album.count} · ${getString(R.string.album_hidden_tag)}" else album.count.toString()
             holder.img.tag = album.coverItem.id
             val cached = MediaRepo.getCachedThumbnail(album.coverItem.id)
             if (cached != null) {
@@ -924,11 +1250,22 @@ class MainActivity : ComponentActivity() {
                 openAlbum(album.name)
             }
             holder.card.setOnLongClickListener {
-                val nowPinned = MediaRepo.togglePinnedAlbum(this@MainActivity, album.name)
-                if (nowPinned) pinnedAlbums.add(album.name) else pinnedAlbums.remove(album.name)
-                val msg = if (nowPinned) getString(R.string.album_pinned, album.name) else getString(R.string.album_unpinned, album.name)
-                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
-                refreshDisplay()
+                val pinLabel = if (isPinned) "Unpin" else "Pin"
+                val hideLabel = if (isExcluded) getString(R.string.album_include) else getString(R.string.album_exclude)
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle(album.name)
+                    .setItems(arrayOf(pinLabel, hideLabel)) { _, which ->
+                        if (which == 0) {
+                            val nowPinned = MediaRepo.togglePinnedAlbum(this@MainActivity, album.name)
+                            if (nowPinned) pinnedAlbums.add(album.name) else pinnedAlbums.remove(album.name)
+                            val msg = if (nowPinned) getString(R.string.album_pinned, album.name) else getString(R.string.album_unpinned, album.name)
+                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                        } else {
+                            val nowExcl = MediaRepo.toggleExcludedAlbum(this@MainActivity, album.name)
+                            if (nowExcl) excludedAlbums.add(album.name) else excludedAlbums.remove(album.name)
+                        }
+                        refreshDisplay()
+                    }.show()
                 true
             }
         }

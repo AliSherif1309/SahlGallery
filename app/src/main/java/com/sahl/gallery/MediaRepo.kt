@@ -41,9 +41,20 @@ data class Album(
 )
 
 sealed class TimelineEntry {
+    data class Memories(val items: List<MediaItem>, val yearsAgoText: String) : TimelineEntry()
     data class Header(val title: String) : TimelineEntry()
     data class Item(val media: MediaItem) : TimelineEntry()
 }
+
+data class TrashedItem(
+    val media: MediaItem,
+    val daysRemaining: Int
+)
+
+data class ExifDetails(
+    val summary: String,
+    val latLong: DoubleArray?
+)
 
 enum class MediaFilter {
     ALL, PHOTOS, VIDEOS, FAVORITES, LARGE
@@ -320,12 +331,15 @@ object MediaRepo {
         }
     }
 
-    fun readExifSummary(context: Context, item: MediaItem): String {
+    fun readExifSummary(context: Context, item: MediaItem): String = readExifDetails(context, item).summary
+
+    fun readExifDetails(context: Context, item: MediaItem): ExifDetails {
         val sb = StringBuilder()
         sb.append(item.name).append('\n')
         sb.append("Album: ").append(item.bucket).append('\n')
         sb.append("Size: ").append(formatBytes(item.sizeBytes)).append('\n')
         sb.append("Date: ").append(SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(item.dateAddedSec * 1000L))).append('\n')
+        var latLong: DoubleArray? = null
         if (!item.isVideo) {
             try {
                 context.contentResolver.openInputStream(item.uri)?.use { stream ->
@@ -345,11 +359,120 @@ object MediaRepo {
                         exp?.let { "${it}s" },
                         focal?.let { "${it}mm" }
                     )
-                    if (details.isNotEmpty()) sb.append(details.joinToString(" · "))
+                    if (details.isNotEmpty()) sb.append(details.joinToString(" · ")).append('\n')
+                    latLong = exif.latLong
+                    latLong?.let { ll ->
+                        sb.append(String.format(Locale.US, "GPS: %.5f, %.5f", ll[0], ll[1]))
+                    }
                 }
             } catch (_: Exception) { }
         }
-        return sb.toString().trim()
+        return ExifDetails(sb.toString().trim(), latLong)
+    }
+
+    fun getExcludedAlbums(context: Context): Set<String> =
+        context.getSharedPreferences("sahl_gallery_prefs", Context.MODE_PRIVATE)
+            .getStringSet("excluded_albums", emptySet()) ?: emptySet()
+
+    fun isAlbumExcluded(context: Context, bucket: String): Boolean =
+        getExcludedAlbums(context).contains(bucket)
+
+    fun toggleExcludedAlbum(context: Context, bucket: String): Boolean {
+        val current = getExcludedAlbums(context).toMutableSet()
+        val nowExcluded = if (current.contains(bucket)) {
+            current.remove(bucket)
+            false
+        } else {
+            current.add(bucket)
+            true
+        }
+        context.getSharedPreferences("sahl_gallery_prefs", Context.MODE_PRIVATE)
+            .edit().putStringSet("excluded_albums", current).apply()
+        return nowExcluded
+    }
+
+    fun filterOutExcluded(items: List<MediaItem>, excludedAlbums: Set<String>): List<MediaItem> {
+        if (excludedAlbums.isEmpty()) return items
+        return items.filter { it.bucket !in excludedAlbums }
+    }
+
+    fun findOnThisDay(items: List<MediaItem>, nowMs: Long = System.currentTimeMillis()): List<MediaItem> {
+        val nowCal = Calendar.getInstance().apply { timeInMillis = nowMs }
+        val curYear = nowCal.get(Calendar.YEAR)
+        val curMonth = nowCal.get(Calendar.MONTH)
+        val curDay = nowCal.get(Calendar.DAY_OF_MONTH)
+        val cal = Calendar.getInstance()
+        return items.filter { item ->
+            cal.timeInMillis = item.dateAddedSec * 1000L
+            cal.get(Calendar.YEAR) < curYear &&
+                cal.get(Calendar.MONTH) == curMonth &&
+                cal.get(Calendar.DAY_OF_MONTH) == curDay
+        }
+    }
+
+    fun loadTrashedMedia(context: Context): List<TrashedItem> {
+        val list = ArrayList<TrashedItem>()
+        val projection = arrayOf(
+            MediaStore.Files.FileColumns._ID,
+            MediaStore.Files.FileColumns.MEDIA_TYPE,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+            MediaStore.MediaColumns.DATE_ADDED,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.Video.VideoColumns.DURATION,
+            MediaStore.MediaColumns.MIME_TYPE,
+            MediaStore.MediaColumns.DATE_EXPIRES
+        )
+        val args = android.os.Bundle().apply {
+            putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_ONLY)
+            putString(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION,
+                "${MediaStore.Files.FileColumns.MEDIA_TYPE}=? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE}=?")
+            putStringArray(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, arrayOf(
+                MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
+                MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString()
+            ))
+            putString(android.content.ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "${MediaStore.MediaColumns.DATE_ADDED} DESC")
+        }
+        val nowSec = System.currentTimeMillis() / 1000L
+        try {
+            context.contentResolver.query(
+                MediaStore.Files.getContentUri("external"),
+                projection,
+                args,
+                null
+            )?.use { c ->
+                val iId = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+                val iType = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
+                val iName = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                val iBucket = c.getColumnIndexOrThrow(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+                val iDate = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
+                val iSize = c.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+                val iDur = c.getColumnIndexOrThrow(MediaStore.Video.VideoColumns.DURATION)
+                val iMime = c.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
+                val iExp = c.getColumnIndex(MediaStore.MediaColumns.DATE_EXPIRES)
+                while (c.moveToNext()) {
+                    val id = c.getLong(iId)
+                    val isVideo = c.getInt(iType) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+                    val baseUri = if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    val uri = ContentUris.withAppendedId(baseUri, id)
+                    val expSec = if (iExp >= 0) c.getLong(iExp) else (nowSec + 30L * 86400L)
+                    val days = (((expSec - nowSec) / 86400L).toInt()).coerceIn(0, 30)
+                    val media = MediaItem(
+                        id = id,
+                        uriString = uri.toString(),
+                        name = c.getString(iName) ?: "",
+                        bucket = c.getString(iBucket) ?: "Trash",
+                        dateAddedSec = c.getLong(iDate),
+                        sizeBytes = c.getLong(iSize),
+                        durationMs = c.getLong(iDur),
+                        isVideo = isVideo,
+                        mimeType = c.getString(iMime) ?: if (isVideo) "video/mp4" else "image/jpeg"
+                    )
+                    list.add(TrashedItem(media, days))
+                }
+            }
+        } catch (_: Exception) { }
+        return list
     }
 
     fun formatBytes(bytes: Long): String {
