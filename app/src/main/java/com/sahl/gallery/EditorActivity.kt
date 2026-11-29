@@ -15,9 +15,9 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
-import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -26,10 +26,18 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
 
 object PhotoEditorMath {
     fun buildColorMatrix(
@@ -79,23 +87,102 @@ object PhotoEditorMath {
             CropRect(0, top, width, top + newH)
         }
     }
+
+    /**
+     * Minimum scale factor >= 1.0 needed so a rotated WxH rectangle has no black corners
+     * inside its original axis-aligned bounds.
+     */
+    fun computeStraightenScale(width: Int, height: Int, degrees: Float): Float {
+        if (width <= 0 || height <= 0 || abs(degrees) < 0.01f) return 1f
+        val rad = Math.toRadians(abs(degrees).toDouble())
+        val c = cos(rad).toFloat()
+        val s = sin(rad).toFloat()
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val scaleX = (w * c + h * s) / w
+        val scaleY = (w * s + h * c) / h
+        return maxOf(scaleX, scaleY, 1f)
+    }
+
+    fun constrainCropRect(rect: RectF, aspectRatio: Float?, minSize: Float = 0.1f): RectF {
+        val out = RectF(rect)
+        if (out.width() < minSize) {
+            val cx = out.centerX()
+            out.left = (cx - minSize / 2f).coerceIn(0f, 1f - minSize)
+            out.right = out.left + minSize
+        }
+        if (out.height() < minSize) {
+            val cy = out.centerY()
+            out.top = (cy - minSize / 2f).coerceIn(0f, 1f - minSize)
+            out.bottom = out.top + minSize
+        }
+        out.left = out.left.coerceIn(0f, 1f - minSize)
+        out.top = out.top.coerceIn(0f, 1f - minSize)
+        out.right = out.right.coerceIn(out.left + minSize, 1f)
+        out.bottom = out.bottom.coerceIn(out.top + minSize, 1f)
+
+        if (aspectRatio != null && aspectRatio > 0f) {
+            val cx = out.centerX()
+            val cy = out.centerY()
+            var w = out.width()
+            var h = w / aspectRatio
+            if (h > 1f) {
+                h = 1f
+                w = h * aspectRatio
+            }
+            if (w > 1f) {
+                w = 1f
+                h = w / aspectRatio
+            }
+            val halfW = w / 2f
+            val halfH = h / 2f
+            val finalCx = cx.coerceIn(halfW, 1f - halfW)
+            val finalCy = cy.coerceIn(halfH, 1f - halfH)
+            out.set(finalCx - halfW, finalCy - halfH, finalCx + halfW, finalCy + halfH)
+        }
+        return out
+    }
 }
 
-enum class BrushMode { NONE, MOSAIC, PEN }
+enum class BrushMode { NONE, MOSAIC, PEN, ARROW, TEXT }
 
+sealed class EditorAnnotation
 data class EditorStroke(
     val isMosaic: Boolean,
     val color: Int,
     val radiusNorm: Float,
     val points: MutableList<PointF> = mutableListOf()
-)
+) : EditorAnnotation()
+
+data class ArrowStroke(
+    val startNorm: PointF,
+    var endNorm: PointF,
+    val color: Int,
+    val widthNorm: Float = 0.008f
+) : EditorAnnotation()
+
+data class TextCallout(
+    val posNorm: PointF,
+    val text: String,
+    val color: Int,
+    val sizeNorm: Float = 0.042f
+) : EditorAnnotation()
 
 /**
- * Interactive editor canvas supporting ColorMatrix preview,
- * Mosaic/Blur privacy brush, and Pen markup strokes in normalized image coordinates.
+ * Interactive editor canvas supporting:
+ *  - ColorMatrix preview + Straighten rotation preview
+ *  - Before/After original comparison
+ *  - Interactive free-drag crop box with corner/edge handles & rule-of-thirds grid
+ *  - Mosaic/Blur, Pen, Arrow, and Text Callout annotations
  */
 class EditorCanvasView(context: Context) : View(context) {
     var bitmap: Bitmap? = null
+        set(value) {
+            field = value
+            invalidate()
+        }
+    var originalBitmap: Bitmap? = null
+    var showOriginal: Boolean = false
         set(value) {
             field = value
             invalidate()
@@ -105,9 +192,25 @@ class EditorCanvasView(context: Context) : View(context) {
             field = value
             invalidate()
         }
+    var straightenDeg: Float = 0f
+        set(value) {
+            field = value
+            invalidate()
+        }
     var brushMode: BrushMode = BrushMode.NONE
     var penColor: Int = Color.parseColor("#E53935")
-    val strokes = mutableListOf<EditorStroke>()
+    val annotations = mutableListOf<EditorAnnotation>()
+
+    var isCropMode: Boolean = false
+        set(value) {
+            field = value
+            invalidate()
+        }
+    var cropAspectRatio: Float? = null
+    val cropRectNorm = RectF(0.05f, 0.05f, 0.95f, 0.95f)
+
+    var onRequestTextCallout: ((posNorm: PointF) -> Unit)? = null
+    var onCompareChanged: ((showingOriginal: Boolean) -> Unit)? = null
 
     private val imgRect = RectF()
     private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -116,25 +219,69 @@ class EditorCanvasView(context: Context) : View(context) {
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-    private val mosaicPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val mosaicPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val arrowFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.DEFAULT_BOLD
+        textAlign = Paint.Align.CENTER
+    }
+    private val textBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xAA000000.toInt()
         style = Paint.Style.FILL
     }
+    private val scrimPaint = Paint().apply { color = 0x99000000.toInt() }
+    private val cropBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+    }
+    private val cropGridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x66FFFFFF
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f
+    }
+    private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+
     private var activeStroke: EditorStroke? = null
+    private var activeArrow: ArrowStroke? = null
+    private var draggingText: TextCallout? = null
+    private var cropDragHandle: Int = -1 // 0..3 corners, 4..7 edges, 8 move
+    private var lastTouchNorm = PointF()
+
+    fun addTextCallout(posNorm: PointF, text: String) {
+        annotations.add(TextCallout(posNorm, text, penColor))
+        invalidate()
+    }
 
     fun undo(): Boolean {
-        if (strokes.isEmpty()) return false
-        strokes.removeAt(strokes.lastIndex)
+        if (annotations.isEmpty()) return false
+        annotations.removeAt(annotations.lastIndex)
         invalidate()
         return true
     }
 
-    fun clearStrokes() {
-        strokes.clear()
+    fun clearAnnotations() {
+        annotations.clear()
         invalidate()
     }
 
-    private fun updateImgRect() {
+    fun resetCropRect(ratio: Float?) {
+        cropAspectRatio = ratio
         val bmp = bitmap ?: return
+        if (ratio == null) {
+            cropRectNorm.set(0.05f, 0.05f, 0.95f, 0.95f)
+        } else {
+            val viewRatio = ratio / (bmp.width.toFloat() / bmp.height.toFloat())
+            val r = PhotoEditorMath.constrainCropRect(RectF(0.08f, 0.08f, 0.92f, 0.92f), viewRatio)
+            cropRectNorm.set(r)
+        }
+        invalidate()
+    }
+
+    private fun updateImgRect(bmp: Bitmap) {
         val vw = width.toFloat()
         val vh = height.toFloat()
         if (vw <= 0f || vh <= 0f) return
@@ -148,18 +295,69 @@ class EditorCanvasView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val bmp = bitmap ?: return
-        updateImgRect()
-        bmpPaint.colorFilter = colorFilter
-        canvas.drawBitmap(bmp, null, imgRect, bmpPaint)
+        val bmp = if (showOriginal) (originalBitmap ?: bitmap) else bitmap
+        bmp ?: return
+        updateImgRect(bmp)
 
-        for (s in strokes) {
-            if (s.isMosaic) {
-                drawMosaicPreview(canvas, bmp, s, imgRect)
-            } else {
-                drawPenStroke(canvas, s, imgRect)
+        if (showOriginal) {
+            bmpPaint.colorFilter = null
+            canvas.drawBitmap(bmp, null, imgRect, bmpPaint)
+            return
+        }
+
+        bmpPaint.colorFilter = colorFilter
+        if (abs(straightenDeg) > 0.05f) {
+            canvas.save()
+            canvas.clipRect(imgRect)
+            val s = PhotoEditorMath.computeStraightenScale(bmp.width, bmp.height, straightenDeg)
+            val cx = imgRect.centerX()
+            val cy = imgRect.centerY()
+            canvas.rotate(straightenDeg, cx, cy)
+            canvas.scale(s, s, cx, cy)
+            canvas.drawBitmap(bmp, null, imgRect, bmpPaint)
+            canvas.restore()
+        } else {
+            canvas.drawBitmap(bmp, null, imgRect, bmpPaint)
+        }
+
+        for (ann in annotations) {
+            when (ann) {
+                is EditorStroke -> if (ann.isMosaic) drawMosaicPreview(canvas, bmp, ann, imgRect) else drawPenStroke(canvas, ann, imgRect)
+                is ArrowStroke -> drawArrow(canvas, ann, imgRect)
+                is TextCallout -> drawTextCallout(canvas, ann, imgRect)
             }
         }
+
+        if (isCropMode) {
+            drawCropOverlay(canvas)
+        }
+    }
+
+    private fun drawCropOverlay(canvas: Canvas) {
+        val l = imgRect.left + cropRectNorm.left * imgRect.width()
+        val t = imgRect.top + cropRectNorm.top * imgRect.height()
+        val r = imgRect.left + cropRectNorm.right * imgRect.width()
+        val b = imgRect.top + cropRectNorm.bottom * imgRect.height()
+
+        canvas.drawRect(imgRect.left, imgRect.top, imgRect.right, t, scrimPaint)
+        canvas.drawRect(imgRect.left, b, imgRect.right, imgRect.bottom, scrimPaint)
+        canvas.drawRect(imgRect.left, t, l, b, scrimPaint)
+        canvas.drawRect(r, t, imgRect.right, b, scrimPaint)
+
+        canvas.drawRect(l, t, r, b, cropBorderPaint)
+        val w = r - l
+        val h = b - t
+        for (i in 1..2) {
+            val x = l + w * i / 3f
+            val y = t + h * i / 3f
+            canvas.drawLine(x, t, x, b, cropGridPaint)
+            canvas.drawLine(l, y, r, y, cropGridPaint)
+        }
+        val hr = 11f
+        canvas.drawCircle(l, t, hr, handlePaint)
+        canvas.drawCircle(r, t, hr, handlePaint)
+        canvas.drawCircle(l, b, hr, handlePaint)
+        canvas.drawCircle(r, b, hr, handlePaint)
     }
 
     private fun drawPenStroke(canvas: Canvas, s: EditorStroke, target: RectF) {
@@ -195,43 +393,203 @@ class EditorCanvasView(context: Context) : View(context) {
         }
     }
 
-    fun renderStrokesToBitmap(outBmp: Bitmap) {
+    private fun drawArrow(canvas: Canvas, a: ArrowStroke, target: RectF) {
+        val x1 = target.left + a.startNorm.x * target.width()
+        val y1 = target.top + a.startNorm.y * target.height()
+        val x2 = target.left + a.endNorm.x * target.width()
+        val y2 = target.top + a.endNorm.y * target.height()
+        val strokeW = (a.widthNorm * target.width()).coerceAtLeast(5f)
+        penPaint.color = a.color
+        penPaint.strokeWidth = strokeW
+        canvas.drawLine(x1, y1, x2, y2, penPaint)
+
+        val headLen = (strokeW * 3.8f).coerceAtLeast(22f)
+        val angle = atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
+        val spread = Math.toRadians(28.0)
+        val p1x = (x2 - headLen * cos(angle - spread)).toFloat()
+        val p1y = (y2 - headLen * sin(angle - spread)).toFloat()
+        val p2x = (x2 - headLen * cos(angle + spread)).toFloat()
+        val p2y = (y2 - headLen * sin(angle + spread)).toFloat()
+        val path = Path().apply {
+            moveTo(x2, y2)
+            lineTo(p1x, p1y)
+            lineTo(p2x, p2y)
+            close()
+        }
+        arrowFillPaint.color = a.color
+        canvas.drawPath(path, arrowFillPaint)
+    }
+
+    private fun drawTextCallout(canvas: Canvas, tc: TextCallout, target: RectF) {
+        val cx = target.left + tc.posNorm.x * target.width()
+        val cy = target.top + tc.posNorm.y * target.height()
+        val ts = (tc.sizeNorm * target.width()).coerceAtLeast(22f)
+        textPaint.textSize = ts
+        textPaint.color = tc.color
+        val tw = textPaint.measureText(tc.text)
+        val fm = textPaint.fontMetrics
+        val padX = ts * 0.45f
+        val padY = ts * 0.25f
+        val bgRect = RectF(cx - tw / 2f - padX, cy + fm.ascent - padY, cx + tw / 2f + padX, cy + fm.descent + padY)
+        canvas.drawRoundRect(bgRect, ts * 0.35f, ts * 0.35f, textBgPaint)
+        canvas.drawText(tc.text, cx, cy, textPaint)
+    }
+
+    fun renderAnnotationsToBitmap(outBmp: Bitmap) {
         val canvas = Canvas(outBmp)
         val target = RectF(0f, 0f, outBmp.width.toFloat(), outBmp.height.toFloat())
-        for (s in strokes) {
-            if (s.isMosaic) {
-                drawMosaicPreview(canvas, outBmp, s, target)
-            } else {
-                drawPenStroke(canvas, s, target)
+        for (ann in annotations) {
+            when (ann) {
+                is EditorStroke -> if (ann.isMosaic) drawMosaicPreview(canvas, outBmp, ann, target) else drawPenStroke(canvas, ann, target)
+                is ArrowStroke -> drawArrow(canvas, ann, target)
+                is TextCallout -> drawTextCallout(canvas, ann, target)
             }
         }
     }
 
+    private fun hitTestCropHandle(x: Float, y: Float): Int {
+        val l = imgRect.left + cropRectNorm.left * imgRect.width()
+        val t = imgRect.top + cropRectNorm.top * imgRect.height()
+        val r = imgRect.left + cropRectNorm.right * imgRect.width()
+        val b = imgRect.top + cropRectNorm.bottom * imgRect.height()
+        val tol = 42f
+        if (hypot(x - l, y - t) < tol) return 0
+        if (hypot(x - r, y - t) < tol) return 1
+        if (hypot(x - l, y - b) < tol) return 2
+        if (hypot(x - r, y - b) < tol) return 3
+        if (abs(x - l) < tol && y in t..b) return 4
+        if (abs(x - r) < tol && y in t..b) return 5
+        if (abs(y - t) < tol && x in l..r) return 6
+        if (abs(y - b) < tol && x in l..r) return 7
+        if (x in l..r && y in t..b) return 8
+        return -1
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (brushMode == BrushMode.NONE || bitmap == null || imgRect.width() <= 0f) return false
+        val bmp = bitmap ?: return false
+        if (imgRect.width() <= 0f) return false
         val nx = ((event.x - imgRect.left) / imgRect.width()).coerceIn(0f, 1f)
         val ny = ((event.y - imgRect.top) / imgRect.height()).coerceIn(0f, 1f)
 
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                val stroke = EditorStroke(
-                    isMosaic = brushMode == BrushMode.MOSAIC,
-                    color = penColor,
-                    radiusNorm = if (brushMode == BrushMode.MOSAIC) 0.045f else 0.012f
-                )
-                stroke.points.add(PointF(nx, ny))
-                strokes.add(stroke)
-                activeStroke = stroke
-                invalidate()
+        if (isCropMode) {
+            val viewRatio = cropAspectRatio?.let { it / (bmp.width.toFloat() / bmp.height.toFloat()) }
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    cropDragHandle = hitTestCropHandle(event.x, event.y)
+                    lastTouchNorm.set(nx, ny)
+                    return cropDragHandle >= 0
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (cropDragHandle < 0) return false
+                    val dx = nx - lastTouchNorm.x
+                    val dy = ny - lastTouchNorm.y
+                    lastTouchNorm.set(nx, ny)
+                    val next = RectF(cropRectNorm)
+                    when (cropDragHandle) {
+                        0 -> { next.left = nx; next.top = ny }
+                        1 -> { next.right = nx; next.top = ny }
+                        2 -> { next.left = nx; next.bottom = ny }
+                        3 -> { next.right = nx; next.bottom = ny }
+                        4 -> next.left = nx
+                        5 -> next.right = nx
+                        6 -> next.top = ny
+                        7 -> next.bottom = ny
+                        8 -> {
+                            val w = next.width()
+                            val h = next.height()
+                            next.left = (next.left + dx).coerceIn(0f, 1f - w)
+                            next.top = (next.top + dy).coerceIn(0f, 1f - h)
+                            next.right = next.left + w
+                            next.bottom = next.top + h
+                        }
+                    }
+                    cropRectNorm.set(PhotoEditorMath.constrainCropRect(next, if (cropDragHandle == 8) null else viewRatio))
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    cropDragHandle = -1
+                    return true
+                }
             }
-            MotionEvent.ACTION_MOVE -> {
-                activeStroke?.points?.add(PointF(nx, ny))
-                invalidate()
+            return true
+        }
+
+        if (brushMode == BrushMode.NONE) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    showOriginal = true
+                    onCompareChanged?.invoke(true)
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    showOriginal = false
+                    onCompareChanged?.invoke(false)
+                    return true
+                }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                activeStroke = null
+            return false
+        }
+
+        when (brushMode) {
+            BrushMode.MOSAIC, BrushMode.PEN -> {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        val stroke = EditorStroke(
+                            isMosaic = brushMode == BrushMode.MOSAIC,
+                            color = penColor,
+                            radiusNorm = if (brushMode == BrushMode.MOSAIC) 0.045f else 0.012f
+                        )
+                        stroke.points.add(PointF(nx, ny))
+                        annotations.add(stroke)
+                        activeStroke = stroke
+                        invalidate()
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        activeStroke?.points?.add(PointF(nx, ny))
+                        invalidate()
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> activeStroke = null
+                }
             }
+            BrushMode.ARROW -> {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        val arrow = ArrowStroke(PointF(nx, ny), PointF(nx, ny), penColor)
+                        annotations.add(arrow)
+                        activeArrow = arrow
+                        invalidate()
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        activeArrow?.endNorm?.set(nx, ny)
+                        invalidate()
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> activeArrow = null
+                }
+            }
+            BrushMode.TEXT -> {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        val existing = annotations.filterIsInstance<TextCallout>().lastOrNull {
+                            hypot(it.posNorm.x - nx, it.posNorm.y - ny) < 0.08f
+                        }
+                        if (existing != null) {
+                            draggingText = existing
+                        } else {
+                            onRequestTextCallout?.invoke(PointF(nx, ny))
+                        }
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        draggingText?.let {
+                            it.posNorm.set(nx, ny)
+                            invalidate()
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> draggingText = null
+                }
+            }
+            BrushMode.NONE -> Unit
         }
         return true
     }
@@ -239,17 +597,25 @@ class EditorCanvasView(context: Context) : View(context) {
 
 class EditorActivity : Activity() {
     private var sourceUri: Uri? = null
+    private var originalBitmap: Bitmap? = null
     private var workingBitmap: Bitmap? = null
     private lateinit var canvasView: EditorCanvasView
+    private lateinit var originalBadge: TextView
 
     private var brightness = 0f
     private var contrast = 1f
     private var saturation = 1f
     private var warmth = 0f
-    private var cropRatio: Float? = null
 
     private lateinit var btnBlur: TextView
     private lateinit var btnDraw: TextView
+    private lateinit var btnArrow: TextView
+    private lateinit var btnText: TextView
+    private lateinit var btnCrop: TextView
+    private lateinit var cropPanel: LinearLayout
+    private lateinit var slidersPanel: LinearLayout
+    private lateinit var seekStraighten: SeekBar
+    private lateinit var straightenLabel: TextView
     private lateinit var seekBright: SeekBar
     private lateinit var seekContrast: SeekBar
     private lateinit var seekSat: SeekBar
@@ -263,6 +629,7 @@ class EditorActivity : Activity() {
     )
     private var penColorIdx = 0
 
+    @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
@@ -301,6 +668,29 @@ class EditorActivity : Activity() {
             setTextColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         })
+        val btnCompare = TextView(this).apply {
+            text = "👁 ${getString(R.string.editor_compare)}"
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+            setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        canvasView.showOriginal = true
+                        originalBadge.visibility = View.VISIBLE
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        canvasView.showOriginal = false
+                        originalBadge.visibility = View.GONE
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+        topBar.addView(btnCompare)
         topBar.addView(Button(this).apply {
             text = getString(R.string.editor_save)
             setBackgroundColor(accent)
@@ -309,40 +699,61 @@ class EditorActivity : Activity() {
         })
         root.addView(topBar)
 
-        // Interactive Canvas
-        canvasView = EditorCanvasView(this)
-        root.addView(canvasView, LinearLayout.LayoutParams(-1, 0, 1f))
+        // Canvas Container with Original Badge
+        val canvasContainer = FrameLayout(this)
+        canvasView = EditorCanvasView(this).apply {
+            onCompareChanged = { showing ->
+                originalBadge.visibility = if (showing) View.VISIBLE else View.GONE
+            }
+            onRequestTextCallout = { pos -> promptTextCallout(pos) }
+        }
+        originalBadge = TextView(this).apply {
+            visibility = View.GONE
+            text = getString(R.string.editor_original_badge)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                setColor(0xCC0E6B4E.toInt())
+                cornerRadius = 12 * dp
+            }
+            setPadding((12 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
+        }
+        canvasContainer.addView(canvasView, FrameLayout.LayoutParams(-1, -1))
+        canvasContainer.addView(originalBadge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = (10 * dp).toInt()
+        })
+        root.addView(canvasContainer, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        // Quick Tools Row: Auto | Rotate | Flip | Crop | Blur | Draw | Undo
+        // Quick Tools Row
         val toolsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding((4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt())
         }
         fun toolBtn(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
             text = label
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
-            setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt())
+            setPadding((9 * dp).toInt(), (8 * dp).toInt(), (9 * dp).toInt(), (8 * dp).toInt())
             setOnClickListener { onClick() }
         }
         toolsRow.addView(toolBtn("✨ ${getString(R.string.editor_auto)}") { applyAutoEnhance() })
         toolsRow.addView(toolBtn("↻") { transformBitmap(90f, false) })
         toolsRow.addView(toolBtn("⇄") { transformBitmap(0f, true) })
-        toolsRow.addView(toolBtn("✂") { pickCropRatio() })
+        btnCrop = toolBtn("✂ ${getString(R.string.editor_crop)}") { toggleCropMode() }
         btnBlur = toolBtn("▦ ${getString(R.string.editor_blur)}") {
+            exitCropIfNeeded()
             canvasView.brushMode = if (canvasView.brushMode == BrushMode.MOSAIC) BrushMode.NONE else BrushMode.MOSAIC
             refreshBrushButtons()
         }
-        btnDraw = toolBtn("${getString(R.string.editor_draw)}") {
+        btnDraw = toolBtn(getString(R.string.editor_draw)) {
+            exitCropIfNeeded()
             if (canvasView.brushMode == BrushMode.PEN) {
                 penColorIdx = (penColorIdx + 1) % penColors.size
-                if (penColorIdx == 0) {
-                    canvasView.brushMode = BrushMode.NONE
-                } else {
-                    canvasView.penColor = penColors[penColorIdx]
-                }
+                if (penColorIdx == 0) canvasView.brushMode = BrushMode.NONE
+                else canvasView.penColor = penColors[penColorIdx]
             } else {
                 penColorIdx = 0
                 canvasView.penColor = penColors[0]
@@ -350,13 +761,116 @@ class EditorActivity : Activity() {
             }
             refreshBrushButtons()
         }
+        btnArrow = toolBtn("➔ ${getString(R.string.editor_arrow)}") {
+            exitCropIfNeeded()
+            if (canvasView.brushMode == BrushMode.ARROW) {
+                penColorIdx = (penColorIdx + 1) % penColors.size
+                if (penColorIdx == 0) canvasView.brushMode = BrushMode.NONE
+                else canvasView.penColor = penColors[penColorIdx]
+            } else {
+                canvasView.penColor = penColors[penColorIdx]
+                canvasView.brushMode = BrushMode.ARROW
+            }
+            refreshBrushButtons()
+        }
+        btnText = toolBtn("T ${getString(R.string.editor_text)}") {
+            exitCropIfNeeded()
+            canvasView.brushMode = if (canvasView.brushMode == BrushMode.TEXT) BrushMode.NONE else BrushMode.TEXT
+            refreshBrushButtons()
+        }
+        toolsRow.addView(btnCrop)
         toolsRow.addView(btnBlur)
         toolsRow.addView(btnDraw)
+        toolsRow.addView(btnArrow)
+        toolsRow.addView(btnText)
         toolsRow.addView(toolBtn("↶") { canvasView.undo() })
-        root.addView(toolsRow)
+        root.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(toolsRow)
+        })
 
-        // Sliders
-        val sliders = LinearLayout(this).apply {
+        // Interactive Crop + Straighten Panel (hidden until Crop is tapped)
+        cropPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#14171A"))
+            setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (14 * dp).toInt())
+        }
+        val aspectRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val aspects = listOf(
+            getString(R.string.editor_crop_free) to null,
+            "1:1" to 1f,
+            "4:3" to 4f / 3f,
+            "16:9" to 16f / 9f,
+            "3:4" to 3f / 4f
+        )
+        for ((lbl, ratio) in aspects) {
+            aspectRow.addView(TextView(this).apply {
+                text = lbl
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.WHITE)
+                setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+                setOnClickListener { canvasView.resetCropRect(ratio) }
+            })
+        }
+        cropPanel.addView(aspectRow)
+
+        val straightRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (6 * dp).toInt(), 0, (6 * dp).toInt())
+        }
+        straightenLabel = TextView(this).apply {
+            text = "${getString(R.string.editor_straighten)} 0°"
+            textSize = 12f
+            setTextColor(Color.LTGRAY)
+            layoutParams = LinearLayout.LayoutParams((104 * dp).toInt(), -2)
+        }
+        seekStraighten = SeekBar(this).apply {
+            max = 90
+            progress = 45
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    val deg = (p - 45).toFloat()
+                    canvasView.straightenDeg = deg
+                    straightenLabel.text = "${getString(R.string.editor_straighten)} ${deg.toInt()}°"
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        straightRow.addView(straightenLabel)
+        straightRow.addView(seekStraighten)
+        cropPanel.addView(straightRow)
+
+        val cropActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        cropActions.addView(Button(this).apply {
+            text = getString(R.string.editor_reset)
+            setOnClickListener {
+                seekStraighten.progress = 45
+                canvasView.straightenDeg = 0f
+                canvasView.resetCropRect(null)
+            }
+        })
+        cropActions.addView(Button(this).apply {
+            text = getString(R.string.editor_apply)
+            setBackgroundColor(accent)
+            setTextColor(Color.WHITE)
+            setOnClickListener { applyInteractiveCrop() }
+        })
+        cropPanel.addView(cropActions)
+        root.addView(cropPanel)
+
+        // Color Sliders Panel
+        slidersPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#14171A"))
             setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt())
@@ -388,7 +902,7 @@ class EditorActivity : Activity() {
                 })
             }
             row.addView(sb)
-            sliders.addView(row)
+            slidersPanel.addView(row)
             return sb
         }
 
@@ -396,16 +910,87 @@ class EditorActivity : Activity() {
         seekContrast = sliderRow(getString(R.string.editor_contrast), 100, 50) { p -> contrast = 0.6f + (p / 100f) * 0.8f }
         seekSat = sliderRow(getString(R.string.editor_saturation), 100, 50) { p -> saturation = p / 50f }
         seekWarmth = sliderRow(getString(R.string.editor_warmth), 100, 50) { p -> warmth = (p - 50) / 160f }
-        root.addView(sliders)
+        root.addView(slidersPanel)
 
         setContentView(root)
         loadBitmap()
     }
 
+    private fun toggleCropMode() {
+        val entering = !canvasView.isCropMode
+        canvasView.isCropMode = entering
+        if (entering) {
+            canvasView.brushMode = BrushMode.NONE
+            canvasView.resetCropRect(null)
+            cropPanel.visibility = View.VISIBLE
+            slidersPanel.visibility = View.GONE
+        } else {
+            cropPanel.visibility = View.GONE
+            slidersPanel.visibility = View.VISIBLE
+        }
+        refreshBrushButtons()
+    }
+
+    private fun exitCropIfNeeded() {
+        if (canvasView.isCropMode) {
+            canvasView.isCropMode = false
+            cropPanel.visibility = View.GONE
+            slidersPanel.visibility = View.VISIBLE
+        }
+    }
+
+    private fun applyInteractiveCrop() {
+        val bmp = workingBitmap ?: return
+        val deg = canvasView.straightenDeg
+        val straightened = if (abs(deg) > 0.05f) {
+            val out = Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888)
+            val c = Canvas(out)
+            val s = PhotoEditorMath.computeStraightenScale(bmp.width, bmp.height, deg)
+            val cx = bmp.width / 2f
+            val cy = bmp.height / 2f
+            c.rotate(deg, cx, cy)
+            c.scale(s, s, cx, cy)
+            c.drawBitmap(bmp, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            if (out !== bmp) bmp.recycle()
+            out
+        } else {
+            bmp
+        }
+        val r = canvasView.cropRectNorm
+        val left = (r.left * straightened.width).toInt().coerceIn(0, straightened.width - 2)
+        val top = (r.top * straightened.height).toInt().coerceIn(0, straightened.height - 2)
+        val right = (r.right * straightened.width).toInt().coerceIn(left + 1, straightened.width)
+        val bottom = (r.bottom * straightened.height).toInt().coerceIn(top + 1, straightened.height)
+        val cropped = Bitmap.createBitmap(straightened, left, top, right - left, bottom - top)
+        if (cropped !== straightened) straightened.recycle()
+        workingBitmap = cropped
+        canvasView.clearAnnotations()
+        canvasView.straightenDeg = 0f
+        seekStraighten.progress = 45
+        canvasView.bitmap = cropped
+        toggleCropMode()
+    }
+
+    private fun promptTextCallout(posNorm: PointF) {
+        val input = EditText(this).apply { hint = getString(R.string.editor_text_hint) }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.editor_text)
+            .setView(input)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val txt = input.text.toString().trim()
+                if (txt.isNotEmpty()) canvasView.addTextCallout(posNorm, txt)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
     private fun refreshBrushButtons() {
         val accent = Color.parseColor("#0E6B4E")
+        btnCrop.setTextColor(if (canvasView.isCropMode) accent else Color.WHITE)
         btnBlur.setTextColor(if (canvasView.brushMode == BrushMode.MOSAIC) accent else Color.WHITE)
         btnDraw.setTextColor(if (canvasView.brushMode == BrushMode.PEN) canvasView.penColor else Color.WHITE)
+        btnArrow.setTextColor(if (canvasView.brushMode == BrushMode.ARROW) canvasView.penColor else Color.WHITE)
+        btnText.setTextColor(if (canvasView.brushMode == BrushMode.TEXT) accent else Color.WHITE)
     }
 
     private fun loadBitmap() {
@@ -416,7 +1001,9 @@ class EditorActivity : Activity() {
                 if (bmp == null) {
                     finish()
                 } else {
+                    originalBitmap = bmp.copy(Bitmap.Config.ARGB_8888, false)
                     workingBitmap = bmp
+                    canvasView.originalBitmap = originalBitmap
                     canvasView.bitmap = bmp
                 }
             }
@@ -436,6 +1023,7 @@ class EditorActivity : Activity() {
     }
 
     private fun transformBitmap(rotateDeg: Float, flipH: Boolean) {
+        exitCropIfNeeded()
         val bmp = workingBitmap ?: return
         val m = Matrix()
         if (rotateDeg != 0f) m.postRotate(rotateDeg)
@@ -443,27 +1031,8 @@ class EditorActivity : Activity() {
         val next = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
         if (next !== bmp) bmp.recycle()
         workingBitmap = next
-        canvasView.clearStrokes()
+        canvasView.clearAnnotations()
         canvasView.bitmap = next
-    }
-
-    private fun pickCropRatio() {
-        val labels = arrayOf("Original", "1:1", "4:3", "16:9", "9:16")
-        val ratios = arrayOf(null, 1f, 4f / 3f, 16f / 9f, 9f / 16f)
-        AlertDialog.Builder(this)
-            .setTitle(R.string.editor_crop)
-            .setItems(labels) { _, which ->
-                cropRatio = ratios[which]
-                val bmp = workingBitmap ?: return@setItems
-                if (cropRatio != null) {
-                    val r = PhotoEditorMath.computeCenteredCropRect(bmp.width, bmp.height, cropRatio)
-                    val cropped = Bitmap.createBitmap(bmp, r.left, r.top, r.width, r.height)
-                    if (cropped !== bmp) bmp.recycle()
-                    workingBitmap = cropped
-                    canvasView.clearStrokes()
-                    canvasView.bitmap = cropped
-                }
-            }.show()
     }
 
     private fun updateFilterPreview() {
@@ -479,7 +1048,7 @@ class EditorActivity : Activity() {
             val canvas = Canvas(out)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { colorFilter = ColorMatrixColorFilter(cm) }
             canvas.drawBitmap(src, 0f, 0f, paint)
-            canvasView.renderStrokesToBitmap(out)
+            canvasView.renderAnnotationsToBitmap(out)
 
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_${System.currentTimeMillis()}_edited")
@@ -511,6 +1080,8 @@ class EditorActivity : Activity() {
     override fun onDestroy() {
         workingBitmap?.recycle()
         workingBitmap = null
+        originalBitmap?.recycle()
+        originalBitmap = null
         super.onDestroy()
     }
 }

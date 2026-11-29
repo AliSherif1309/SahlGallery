@@ -5,12 +5,12 @@ plugins {
 
 android {
     namespace = "com.sahl.gallery"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.sahl.gallery"
         minSdk = 30
-        targetSdk = 34
+        targetSdk = 35
         val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionCode = run
         versionName = "1.$run"

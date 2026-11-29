@@ -92,6 +92,11 @@
             android:configChanges="orientation|screenSize|screenLayout" />
 
         <activity
+            android:name=".TrashActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout" />
+
+        <activity
             android:name=".SettingsActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|screenLayout" />
@@ -109,5 +114,15 @@
             android:authorities="com.sahl.gallery.union"
             android:exported="true"
             android:readPermission="com.sahl.permission.UNION" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

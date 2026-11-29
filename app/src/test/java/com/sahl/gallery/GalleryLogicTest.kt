@@ -1,9 +1,11 @@
 package com.sahl.gallery
 
+import android.graphics.RectF
 import android.net.Uri
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Calendar
 
 class GalleryLogicTest {
     private fun item(
@@ -115,5 +117,56 @@ class GalleryLogicTest {
         assertEquals("Downloads", sortedByNamePinned.first().name)
         val sortedCameraPinned = MediaRepo.sortAlbums(albums, AlbumSort.COUNT, setOf("Camera"))
         assertEquals("Camera", sortedCameraPinned.first().name)
+    }
+
+    @Test
+    fun straightenScaleAndCropConstraintWork() {
+        assertEquals(1f, PhotoEditorMath.computeStraightenScale(1000, 1000, 0f), 0.001f)
+        val scale15 = PhotoEditorMath.computeStraightenScale(1000, 1000, 15f)
+        assertTrue(scale15 > 1.2f)
+
+        val constrained = PhotoEditorMath.constrainCropRect(RectF(-0.2f, 0.1f, 0.8f, 0.9f), 1f)
+        assertTrue(constrained.left >= 0f && constrained.right <= 1f)
+        assertEquals(constrained.width(), constrained.height(), 0.01f)
+    }
+
+    @Test
+    fun excludedAlbumsAndOnThisDayWork() {
+        val list = listOf(
+            item(1, "a.jpg", "Camera", 100),
+            item(2, "b.jpg", "WhatsApp Images", 200)
+        )
+        val filtered = MediaRepo.filterOutExcluded(list, setOf("WhatsApp Images"))
+        assertEquals(1, filtered.size)
+        assertEquals("Camera", filtered[0].bucket)
+
+        val cal = Calendar.getInstance().apply { set(2026, Calendar.NOVEMBER, 29, 10, 0, 0) }
+        val nowMs = cal.timeInMillis
+        val calLastYear = Calendar.getInstance().apply { set(2025, Calendar.NOVEMBER, 29, 14, 0, 0) }
+        val calOtherDay = Calendar.getInstance().apply { set(2025, Calendar.NOVEMBER, 28, 14, 0, 0) }
+        val memories = MediaRepo.findOnThisDay(
+            listOf(
+                item(10, "same.jpg", "Camera", calLastYear.timeInMillis / 1000L),
+                item(11, "diff.jpg", "Camera", calOtherDay.timeInMillis / 1000L),
+                item(12, "today.jpg", "Camera", nowMs / 1000L)
+            ),
+            nowMs = nowMs
+        )
+        assertEquals(1, memories.size)
+        assertEquals(10L, memories[0].id)
+    }
+
+    @Test
+    fun sharpnessAndDarkDetectionWork() {
+        val darkFlat = IntArray(25) { 0xFF050505.toInt() }
+        val sharpCheck = IntArray(25) { i -> if (i % 2 == 0) 0xFFFFFFFF.toInt() else 0xFF000000.toInt() }
+        assertTrue(DuplicateFinder.computeMeanLuma(darkFlat) < 10f)
+        assertEquals(0f, DuplicateFinder.computeSharpness(darkFlat, 5, 5), 0.01f)
+        assertTrue(DuplicateFinder.computeSharpness(sharpCheck, 5, 5) > 1000f)
+
+        val ordered = DuplicateFinder.orderGroupSharpestFirst(
+            listOf(item(1, "blurry.jpg", "Camera", 100) to 5f, item(2, "sharp.jpg", "Camera", 90) to 120f)
+        )
+        assertEquals(2L, ordered[0].id)
     }
 }

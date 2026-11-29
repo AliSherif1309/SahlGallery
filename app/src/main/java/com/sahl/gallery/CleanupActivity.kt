@@ -1,5 +1,6 @@
 package com.sahl.gallery
 
+import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -110,25 +111,30 @@ class CleanupActivity : ComponentActivity() {
 
         Thread {
             val all = MediaRepo.loadAllMedia(this)
-            val dupGroups = DuplicateFinder.findDuplicateGroups(this, all)
+            val result = DuplicateFinder.scanLibrary(this, all) { done, total ->
+                runOnUiThread {
+                    statusText.text = getString(R.string.cleanup_scanning_progress, done, total)
+                }
+            }
             val large = all.filter { it.sizeBytes >= 20L * 1024L * 1024L }.sortedByDescending { it.sizeBytes }
             val screenshots = all.filter { it.bucket.equals("Screenshots", ignoreCase = true) }
 
             runOnUiThread {
                 selectedItems.clear()
-                // Pre-select extra copies in duplicate groups (keep the first/newest)
-                for (g in dupGroups) {
+                // Pre-select extra copies in duplicate groups (keep index 0 = sharpest)
+                for (g in result.duplicateGroups) {
                     for (idx in 1 until g.size) {
                         selectedItems[g[idx].id] = g[idx]
                     }
                 }
-                renderResults(dupGroups, large, screenshots)
+                renderResults(result.duplicateGroups, result.blurryOrDark, large, screenshots)
             }
         }.start()
     }
 
     private fun renderResults(
         dupGroups: List<List<MediaItem>>,
+        blurryOrDark: List<MediaItem>,
         large: List<MediaItem>,
         screenshots: List<MediaItem>
     ) {
@@ -187,6 +193,12 @@ class CleanupActivity : ComponentActivity() {
                     updateTrashButton()
                 }
             }
+            val openPreview = View.OnClickListener {
+                ViewerActivity.pendingItems = listOf(item)
+                startActivity(Intent(this@CleanupActivity, ViewerActivity::class.java).putExtra("index", 0))
+            }
+            thumb.setOnClickListener(openPreview)
+            info.setOnClickListener(openPreview)
             row.addView(thumb)
             row.addView(info)
             row.addView(cb)
@@ -197,10 +209,14 @@ class CleanupActivity : ComponentActivity() {
             sectionHeader("${getString(R.string.cleanup_duplicates)} (${dupGroups.sumOf { it.size - 1 }})")
             dupGroups.forEachIndexed { gIdx, group ->
                 group.forEachIndexed { idx, item ->
-                    val label = if (idx == 0) "Keep #${gIdx + 1}" else "Duplicate #${gIdx + 1}"
+                    val label = if (idx == 0) "${getString(R.string.cleanup_keep_sharpest)} #${gIdx + 1}" else "Duplicate #${gIdx + 1}"
                     itemRow(item, label)
                 }
             }
+        }
+        if (blurryOrDark.isNotEmpty()) {
+            sectionHeader("${getString(R.string.cleanup_blurry)} (${blurryOrDark.size})")
+            blurryOrDark.take(30).forEach { itemRow(it, it.bucket) }
         }
         if (large.isNotEmpty()) {
             sectionHeader("${getString(R.string.cleanup_large)} (${large.size})")
@@ -211,7 +227,7 @@ class CleanupActivity : ComponentActivity() {
             screenshots.take(20).forEach { itemRow(it, "Screenshots") }
         }
 
-        if (dupGroups.isEmpty() && large.isEmpty() && screenshots.isEmpty()) {
+        if (dupGroups.isEmpty() && blurryOrDark.isEmpty() && large.isEmpty() && screenshots.isEmpty()) {
             statusText.text = getString(R.string.cleanup_clean)
         } else {
             updateTrashButton()

@@ -1,20 +1,28 @@
 package com.sahl.gallery
 
-import android.app.Activity
+import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.WallpaperManager
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.MediaController
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.VideoView
@@ -27,6 +35,7 @@ import androidx.viewpager2.widget.ViewPager2
 class ViewerActivity : ComponentActivity() {
     companion object {
         var pendingItems: List<MediaItem> = emptyList()
+        var knownAlbumNames: List<String> = emptyList()
     }
 
     private var items: MutableList<MediaItem> = mutableListOf()
@@ -166,12 +175,10 @@ class ViewerActivity : ComponentActivity() {
             setOnClickListener { onClick() }
         }
         btnFav = actionBtn("♡ ${getString(R.string.action_favorite)}") { toggleFav() }
-        btnEdit = actionBtn("${getString(R.string.action_edit)}") { openEditor() }
-        val btnShare = actionBtn("↗ ${getString(R.string.action_share)}") {
-            currentItem()?.let { MediaRepo.shareUri(this, it.uri, it.mimeType) }
-        }
+        btnEdit = actionBtn(getString(R.string.action_edit)) { openEditor() }
+        val btnShare = actionBtn("↗ ${getString(R.string.action_share)}") { showShareSheet() }
         val btnInfo = actionBtn("ⓘ ${getString(R.string.action_info)}") { showInfo() }
-        val btnDelete = actionBtn("${getString(R.string.action_delete)}") { trashCurrent() }
+        val btnDelete = actionBtn(getString(R.string.action_delete)) { trashCurrent() }
 
         bottomBar.addView(btnFav)
         bottomBar.addView(btnEdit)
@@ -215,14 +222,113 @@ class ViewerActivity : ComponentActivity() {
         editLauncher.launch(Intent(this, EditorActivity::class.java).setData(item.uri))
     }
 
+    private fun showShareSheet() {
+        val item = currentItem() ?: return
+        if (item.isVideo) {
+            MediaRepo.shareUri(this, item.uri, item.mimeType)
+            return
+        }
+        val opts = arrayOf(
+            getString(R.string.share_original),
+            getString(R.string.share_clean),
+            getString(R.string.share_compress)
+        )
+        AlertDialog.Builder(this)
+            .setTitle(R.string.action_share)
+            .setItems(opts) { _, which ->
+                when (which) {
+                    0 -> MediaRepo.shareUri(this, item.uri, item.mimeType)
+                    1 -> Thread {
+                        val cleanUri = ImageExportHelper.stripMetadataToCache(this, item)
+                        runOnUiThread {
+                            if (cleanUri != null) MediaRepo.shareUri(this, cleanUri, "image/jpeg")
+                            else Toast.makeText(this, "Export failed", Toast.LENGTH_SHORT).show()
+                        }
+                    }.start()
+                    2 -> showCompressDialog(item, shareAfter = true)
+                }
+            }.show()
+    }
+
+    private fun showCompressDialog(item: MediaItem, shareAfter: Boolean) {
+        val dp = resources.displayMetrics.density
+        val presets = arrayOf(
+            CompressPreset.UNDER_500KB.label,
+            CompressPreset.UNDER_1MB.label,
+            CompressPreset.MAX_1080P.label,
+            CompressPreset.CUSTOM.label
+        )
+        AlertDialog.Builder(this)
+            .setTitle(R.string.compress_title)
+            .setItems(presets) { _, which ->
+                val preset = CompressPreset.entries[which]
+                if (preset == CompressPreset.CUSTOM) {
+                    var q = 80
+                    val box = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (8 * dp).toInt())
+                    }
+                    val lbl = TextView(this).apply { text = "Quality: 80%" }
+                    val sb = SeekBar(this).apply {
+                        max = 90
+                        progress = 70
+                        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                                q = p + 10
+                                lbl.text = "Quality: $q%"
+                            }
+                            override fun onStartTrackingTouch(s: SeekBar?) {}
+                            override fun onStopTrackingTouch(s: SeekBar?) {}
+                        })
+                    }
+                    box.addView(lbl)
+                    box.addView(sb)
+                    AlertDialog.Builder(this)
+                        .setTitle(R.string.compress_title)
+                        .setView(box)
+                        .setPositiveButton(if (shareAfter) R.string.action_share else R.string.compress_save_copy) { _, _ ->
+                            runCompress(item, preset, q, !shareAfter)
+                        }
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show()
+                } else {
+                    runCompress(item, preset, 85, !shareAfter)
+                }
+            }.show()
+    }
+
+    private fun runCompress(item: MediaItem, preset: CompressPreset, quality: Int, saveToGallery: Boolean) {
+        Thread {
+            val res = ImageExportHelper.compressImage(this, item, preset, quality, saveToGallery)
+            runOnUiThread {
+                if (res == null) {
+                    Toast.makeText(this, "Compression failed", Toast.LENGTH_SHORT).show()
+                } else if (saveToGallery) {
+                    Toast.makeText(this, getString(R.string.compress_saved, MediaRepo.formatBytes(res.sizeBytes)), Toast.LENGTH_SHORT).show()
+                    setResult(RESULT_OK)
+                } else {
+                    MediaRepo.shareUri(this, res.uri, "image/jpeg")
+                }
+            }
+        }.start()
+    }
+
     private fun showInfo() {
         val item = currentItem() ?: return
-        val msg = MediaRepo.readExifSummary(this, item)
-        AlertDialog.Builder(this)
+        val details = MediaRepo.readExifDetails(this, item)
+        val b = AlertDialog.Builder(this)
             .setTitle(R.string.action_info)
-            .setMessage(msg)
+            .setMessage(details.summary)
             .setPositiveButton(android.R.string.ok, null)
-            .show()
+        details.latLong?.let { ll ->
+            b.setNeutralButton(R.string.open_in_maps) { _, _ ->
+                try {
+                    val geo = Uri.parse("geo:${ll[0]},${ll[1]}?q=${ll[0]},${ll[1]}")
+                    startActivity(Intent(Intent.ACTION_VIEW, geo))
+                } catch (_: Exception) { }
+            }
+        }
+        b.show()
     }
 
     private fun trashCurrent() {
@@ -235,30 +341,65 @@ class ViewerActivity : ComponentActivity() {
         }
     }
 
+    private fun pickAlbumAndTransfer(item: MediaItem, moveAfterCopy: Boolean) {
+        val albums = (knownAlbumNames + listOf("SahlGallery", "Camera", "Pictures"))
+            .distinct()
+            .filter { it.isNotBlank() }
+        val choices = albums + getString(R.string.new_album)
+        AlertDialog.Builder(this)
+            .setTitle(if (moveAfterCopy) R.string.action_move_to else R.string.action_copy_to)
+            .setItems(choices.toTypedArray()) { _, idx ->
+                if (idx == choices.lastIndex) {
+                    val input = EditText(this).apply { hint = getString(R.string.new_album_hint) }
+                    AlertDialog.Builder(this)
+                        .setTitle(R.string.new_album)
+                        .setView(input)
+                        .setPositiveButton(android.R.string.ok) { _, _ ->
+                            val name = input.text.toString().trim()
+                            if (name.isNotEmpty()) executeTransfer(item, name, moveAfterCopy)
+                        }
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show()
+                } else {
+                    executeTransfer(item, choices[idx], moveAfterCopy)
+                }
+            }.show()
+    }
+
+    private fun executeTransfer(item: MediaItem, targetAlbum: String, moveAfterCopy: Boolean) {
+        Thread {
+            val dest = MediaRepo.copyToAlbum(this, item, targetAlbum)
+            runOnUiThread {
+                if (dest != null) {
+                    setResult(RESULT_OK)
+                    if (moveAfterCopy) {
+                        Toast.makeText(this, getString(R.string.moved_to_album, targetAlbum), Toast.LENGTH_SHORT).show()
+                        trashCurrent()
+                    } else {
+                        Toast.makeText(this, getString(R.string.copied_to_album, targetAlbum), Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }.start()
+    }
+
     private fun showMoreMenu() {
         val item = currentItem() ?: return
-        val opts = mutableListOf(getString(R.string.action_copy_to), getString(R.string.action_lock))
-        if (!item.isVideo) opts.add(getString(R.string.action_wallpaper))
+        val opts = mutableListOf(
+            getString(R.string.action_move_to),
+            getString(R.string.action_copy_to),
+            getString(R.string.action_lock)
+        )
+        if (!item.isVideo) {
+            opts.add(getString(R.string.compress_title))
+            opts.add(getString(R.string.action_wallpaper))
+        }
         AlertDialog.Builder(this)
             .setItems(opts.toTypedArray()) { _, which ->
                 when (opts[which]) {
-                    getString(R.string.action_copy_to) -> {
-                        val albums = arrayOf("SahlGallery", "Favorites", "Camera")
-                        AlertDialog.Builder(this)
-                            .setTitle(R.string.action_copy_to)
-                            .setItems(albums) { _, aIdx ->
-                                val target = albums[aIdx]
-                                Thread {
-                                    val dest = MediaRepo.copyToAlbum(this, item, target)
-                                    runOnUiThread {
-                                        if (dest != null) {
-                                            Toast.makeText(this, getString(R.string.copied_to_album, target), Toast.LENGTH_SHORT).show()
-                                            setResult(RESULT_OK)
-                                        }
-                                    }
-                                }.start()
-                            }.show()
-                    }
+                    getString(R.string.action_move_to) -> pickAlbumAndTransfer(item, moveAfterCopy = true)
+                    getString(R.string.action_copy_to) -> pickAlbumAndTransfer(item, moveAfterCopy = false)
+                    getString(R.string.compress_title) -> showCompressDialog(item, shareAfter = false)
                     getString(R.string.action_lock) -> {
                         Thread {
                             val ok = MediaRepo.moveToVault(this, item)
@@ -284,6 +425,73 @@ class ViewerActivity : ComponentActivity() {
             }.show()
     }
 
+    private fun showTrimDialog(item: MediaItem, durationMs: Long) {
+        val totalMs = durationMs.coerceAtLeast(2000L)
+        val dp = resources.displayMetrics.density
+        var startMs = 0L
+        var endMs = totalMs
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (8 * dp).toInt())
+        }
+        val infoLabel = TextView(this).apply {
+            text = "${MediaRepo.formatDuration(startMs)} – ${MediaRepo.formatDuration(endMs)}"
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, (8 * dp).toInt())
+        }
+        val sbStart = SeekBar(this).apply {
+            max = (totalMs / 1000L).toInt().coerceAtLeast(1)
+            progress = 0
+        }
+        val sbEnd = SeekBar(this).apply {
+            max = sbStart.max
+            progress = sbStart.max
+        }
+        val updateLbl = {
+            infoLabel.text = "${MediaRepo.formatDuration(startMs)} – ${MediaRepo.formatDuration(endMs)}"
+        }
+        sbStart.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                startMs = (p * 1000L).coerceAtMost((endMs - 1000L).coerceAtLeast(0L))
+                updateLbl()
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+        sbEnd.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                endMs = (p * 1000L).coerceAtLeast((startMs + 1000L).coerceAtMost(totalMs))
+                updateLbl()
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+        box.addView(infoLabel)
+        box.addView(TextView(this).apply { text = getString(R.string.video_trim_start) })
+        box.addView(sbStart)
+        box.addView(TextView(this).apply { text = getString(R.string.video_trim_end) })
+        box.addView(sbEnd)
+
+        AlertDialog.Builder(this)
+            .setTitle(R.string.video_trim_title)
+            .setView(box)
+            .setPositiveButton(R.string.editor_apply) { _, _ ->
+                Thread {
+                    val out = VideoTrimmer.trimLossless(this, item.uri, startMs, endMs)
+                    runOnUiThread {
+                        if (out != null) {
+                            Toast.makeText(this, R.string.video_trimmed, Toast.LENGTH_SHORT).show()
+                            setResult(RESULT_OK)
+                        } else {
+                            Toast.makeText(this, "Trim failed", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }.start()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
     inner class ViewerAdapter : RecyclerView.Adapter<ViewerAdapter.VH>() {
         inner class VH(val container: FrameLayout) : RecyclerView.ViewHolder(container)
 
@@ -297,21 +505,176 @@ class ViewerActivity : ComponentActivity() {
 
         override fun getItemCount(): Int = items.size
 
+        @SuppressLint("ClickableViewAccessibility")
         override fun onBindViewHolder(holder: VH, position: Int) {
             val item = items[position]
             holder.container.removeAllViews()
             if (item.isVideo) {
-                val vv = VideoView(holder.container.context).apply {
+                val ctx = holder.container.context
+                val dp = ctx.resources.displayMetrics.density
+                val handler = Handler(Looper.getMainLooper())
+                var mediaPlayer: MediaPlayer? = null
+                var isMuted = false
+                val speeds = floatArrayOf(0.5f, 1.0f, 1.5f, 2.0f)
+                var speedIdx = 1
+                var videoDurMs = item.durationMs.coerceAtLeast(1000L)
+
+                val vv = VideoView(ctx).apply {
                     setVideoURI(item.uri)
-                    val mc = MediaController(holder.container.context)
-                    mc.setAnchorView(this)
-                    setMediaController(mc)
-                    setOnPreparedListener { mp ->
-                        mp.isLooping = true
-                        start()
-                    }
                 }
                 holder.container.addView(vv, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+
+                val seekToast = TextView(ctx).apply {
+                    visibility = View.GONE
+                    textSize = 16f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    background = GradientDrawable().apply {
+                        setColor(0xAA000000.toInt())
+                        cornerRadius = 16 * dp
+                    }
+                    setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt())
+                }
+                holder.container.addView(seekToast, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+
+                val overlay = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setBackgroundColor(Color.argb(150, 0, 0, 0))
+                    setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt())
+                }
+                val seekRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val tvCur = TextView(ctx).apply { text = "0:00"; textSize = 11.5f; setTextColor(Color.WHITE) }
+                val tvTotal = TextView(ctx).apply { text = MediaRepo.formatDuration(videoDurMs); textSize = 11.5f; setTextColor(Color.LTGRAY) }
+                val sb = SeekBar(ctx).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                    setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                        override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                            if (fromUser) {
+                                vv.seekTo(p)
+                                tvCur.text = MediaRepo.formatDuration(p.toLong())
+                            }
+                        }
+                        override fun onStartTrackingTouch(s: SeekBar?) {}
+                        override fun onStopTrackingTouch(s: SeekBar?) {}
+                    })
+                }
+                seekRow.addView(tvCur)
+                seekRow.addView(sb)
+                seekRow.addView(tvTotal)
+                overlay.addView(seekRow)
+
+                val ctrlRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER
+                    setPadding(0, (4 * dp).toInt(), 0, 0)
+                }
+                fun vBtn(lbl: String, onClick: (TextView) -> Unit): TextView = TextView(ctx).apply {
+                    text = lbl
+                    textSize = 12f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+                    setOnClickListener { onClick(this) }
+                }
+                val btnPlay = vBtn("⏸") { b ->
+                    if (vv.isPlaying) {
+                        vv.pause()
+                        b.text = "▶"
+                    } else {
+                        vv.start()
+                        b.text = "⏸"
+                    }
+                }
+                val btnMute = vBtn("🔊") { b ->
+                    isMuted = !isMuted
+                    val vol = if (isMuted) 0f else 1f
+                    mediaPlayer?.setVolume(vol, vol)
+                    b.text = if (isMuted) "🔇" else "🔊"
+                }
+                val btnSpeed = vBtn("1×") { b ->
+                    speedIdx = (speedIdx + 1) % speeds.size
+                    val sp = speeds[speedIdx]
+                    b.text = "${if (sp == 1f) "1" else sp}×"
+                    try {
+                        mediaPlayer?.let { mp ->
+                            mp.playbackParams = mp.playbackParams.setSpeed(sp)
+                        }
+                    } catch (_: Exception) { }
+                }
+                val btnFrame = vBtn("📷 ${getString(R.string.video_save_frame)}") {
+                    val posMs = vv.currentPosition.toLong().coerceAtLeast(0L)
+                    Thread {
+                        val u = VideoTrimmer.saveVideoFrame(this@ViewerActivity, item.uri, posMs)
+                        runOnUiThread {
+                            if (u != null) {
+                                Toast.makeText(this@ViewerActivity, R.string.video_frame_saved, Toast.LENGTH_SHORT).show()
+                                setResult(RESULT_OK)
+                            }
+                        }
+                    }.start()
+                }
+                val btnTrim = vBtn("✂ ${getString(R.string.video_trim)}") {
+                    vv.pause()
+                    btnPlay.text = "▶"
+                    showTrimDialog(item, videoDurMs)
+                }
+                ctrlRow.addView(btnPlay)
+                ctrlRow.addView(btnMute)
+                ctrlRow.addView(btnSpeed)
+                ctrlRow.addView(btnFrame)
+                ctrlRow.addView(btnTrim)
+                overlay.addView(ctrlRow)
+
+                holder.container.addView(overlay, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
+                    bottomMargin = (68 * dp).toInt()
+                })
+
+                val tick = object : Runnable {
+                    override fun run() {
+                        if (vv.isAttachedToWindow) {
+                            val pos = vv.currentPosition
+                            sb.progress = pos
+                            tvCur.text = MediaRepo.formatDuration(pos.toLong())
+                            handler.postDelayed(this, 300L)
+                        }
+                    }
+                }
+
+                vv.setOnPreparedListener { mp ->
+                    mediaPlayer = mp
+                    mp.isLooping = true
+                    videoDurMs = mp.duration.toLong().coerceAtLeast(1000L)
+                    sb.max = videoDurMs.toInt()
+                    tvTotal.text = MediaRepo.formatDuration(videoDurMs)
+                    vv.start()
+                    handler.post(tick)
+                }
+
+                val gd = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
+                    override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                        toggleChrome()
+                        overlay.visibility = if (chromeVisible) View.VISIBLE else View.GONE
+                        return true
+                    }
+
+                    override fun onDoubleTap(e: MotionEvent): Boolean {
+                        val forward = e.x > holder.container.width / 2f
+                        val delta = if (forward) 10_000 else -10_000
+                        val target = (vv.currentPosition + delta).coerceIn(0, videoDurMs.toInt())
+                        vv.seekTo(target)
+                        seekToast.text = if (forward) "+10s ⏩" else "⏪ -10s"
+                        seekToast.visibility = View.VISIBLE
+                        handler.postDelayed({ seekToast.visibility = View.GONE }, 700L)
+                        return true
+                    }
+                })
+                holder.container.setOnTouchListener { _, ev ->
+                    gd.onTouchEvent(ev)
+                    true
+                }
             } else {
                 val zv = ZoomImageView(holder.container.context).apply {
                     onSingleTap = { toggleChrome() }
