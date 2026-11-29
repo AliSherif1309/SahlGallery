@@ -645,8 +645,8 @@ class EditorActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
-            fitsSystemWindows = true
         }
+        SahlCore.applySafeInsets(root, includeIme = true)
 
         // Top Bar
         val topBar = LinearLayout(this).apply {

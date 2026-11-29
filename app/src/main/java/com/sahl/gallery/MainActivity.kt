@@ -217,8 +217,8 @@ class MainActivity : ComponentActivity() {
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(bg)
-            fitsSystemWindows = true
         }
+        SahlCore.applySafeInsets(root, includeIme = true)
 
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(col, FrameLayout.LayoutParams(-1, -1))
