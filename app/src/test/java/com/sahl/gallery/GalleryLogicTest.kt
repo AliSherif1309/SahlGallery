@@ -175,4 +175,24 @@ class GalleryLogicTest {
         assertEquals(1700000000L, MediaRepo.resolveEffectiveDateSec(1700000000_000L, 1750000000L))
         assertEquals(1750000000L, MediaRepo.resolveEffectiveDateSec(0L, 1750000000L))
     }
+
+    @Test
+    fun mergeOrPrependMaintainsDescendingOrderWithoutDuplicates() {
+        val existing = listOf(
+            item(2, "b.jpg", "SahlCamera", 200),
+            item(1, "a.jpg", "Camera", 100)
+        )
+        val newest = item(3, "c.jpg", "SahlCamera", 300)
+        val prepended = MediaRepo.mergeOrPrepend(existing, newest)
+        assertEquals(listOf(3L, 2L, 1L), prepended.map { it.id })
+
+        val updated = item(2, "b_updated.jpg", "SahlCamera", 250)
+        val replaced = MediaRepo.mergeOrPrepend(prepended, updated)
+        assertEquals(listOf(3L, 2L, 1L), replaced.map { it.id })
+        assertEquals("b_updated.jpg", replaced[1].name)
+
+        val older = item(4, "old.jpg", "Camera", 150)
+        val inserted = MediaRepo.mergeOrPrepend(replaced, older)
+        assertEquals(listOf(3L, 2L, 4L, 1L), inserted.map { it.id })
+    }
 }

@@ -3,7 +3,10 @@ package com.sahl.gallery
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.database.ContentObserver
@@ -18,6 +21,7 @@ import android.os.Looper
 import android.os.Parcelable
 import android.provider.MediaStore
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
@@ -73,13 +77,25 @@ class MainActivity : ComponentActivity() {
 
     private val mediaExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val reloadQueued = AtomicBoolean(false)
     private val reloadRunnable = Runnable {
         if (hasMediaPermission()) reloadMedia()
     }
     private val mediaObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
-            mainHandler.removeCallbacks(reloadRunnable)
-            mainHandler.postDelayed(reloadRunnable, 120L)
+            if (!hasMediaPermission()) return
+            if (isSingleMediaUri(uri)) {
+                loadSingleItemFast(uri!!)
+            } else {
+                scheduleFullReload(40L)
+            }
+        }
+    }
+    private val mediaSavedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (!hasMediaPermission()) return
+            val uriStr = intent?.getStringExtra("uri") ?: return
+            loadSingleItemFast(Uri.parse(uriStr))
         }
     }
     private lateinit var selectionCountText: TextView
@@ -162,6 +178,13 @@ class MainActivity : ComponentActivity() {
         contentResolver.registerContentObserver(
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, mediaObserver
         )
+        val savedFilter = IntentFilter("com.sahl.action.MEDIA_SAVED")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(mediaSavedReceiver, savedFilter, "com.sahl.permission.UNION", null, RECEIVER_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(mediaSavedReceiver, savedFilter, "com.sahl.permission.UNION", null)
+        }
 
         if (hasMediaPermission()) {
             permissionOverlay.visibility = View.GONE
@@ -188,6 +211,9 @@ class MainActivity : ComponentActivity() {
         mainHandler.removeCallbacks(reloadRunnable)
         try {
             contentResolver.unregisterContentObserver(mediaObserver)
+        } catch (_: Exception) {}
+        try {
+            unregisterReceiver(mediaSavedReceiver)
         } catch (_: Exception) {}
         mediaExecutor.shutdownNow()
         super.onDestroy()
@@ -577,30 +603,70 @@ class MainActivity : ComponentActivity() {
         recycler.layoutManager = lm
     }
 
-    private fun reloadMedia() {
+    private fun isSingleMediaUri(uri: Uri?): Boolean {
+        val s = uri?.toString() ?: return false
+        return uri.lastPathSegment?.toLongOrNull() != null &&
+            (s.contains("/images/media/") || s.contains("/video/media/"))
+    }
+
+    private fun scheduleFullReload(delayMs: Long) {
+        mainHandler.removeCallbacks(reloadRunnable)
+        mainHandler.postDelayed(reloadRunnable, delayMs)
+    }
+
+    private fun loadSingleItemFast(uri: Uri) {
         val showHidden = getSharedPreferences("sahl_gallery_prefs", MODE_PRIVATE).getBoolean("show_hidden", false)
         if (mediaExecutor.isShutdown) return
         mediaExecutor.execute {
+            val item = MediaRepo.loadMediaByUri(this, uri, includeHidden = showHidden)
+            if (item == null) {
+                mainHandler.post { scheduleFullReload(60L) }
+                return@execute
+            }
+            MediaRepo.preloadThumbnail(this, item)
+            runOnUiThread {
+                val updated = MediaRepo.mergeOrPrepend(allItems, item)
+                if (updated == allItems) return@runOnUiThread
+                allItems = updated
+                albums = MediaRepo.sortAlbums(MediaRepo.buildAlbums(updated), albumSort, pinnedAlbums)
+                ViewerActivity.knownAlbumNames = albums.map { it.name }
+                refreshDisplay()
+            }
+        }
+    }
+
+    private fun reloadMedia() {
+        val showHidden = getSharedPreferences("sahl_gallery_prefs", MODE_PRIVATE).getBoolean("show_hidden", false)
+        if (mediaExecutor.isShutdown) return
+        if (!reloadQueued.compareAndSet(false, true)) return
+        mediaExecutor.execute {
+            reloadQueued.set(false)
             val loaded = MediaRepo.loadAllMedia(this, includeHidden = showHidden)
             val favs = MediaRepo.getFavorites(this)
             val pinned = MediaRepo.getPinnedAlbums(this)
             val excluded = MediaRepo.getExcludedAlbums(this).toMutableSet()
-            val trashed = MediaRepo.loadTrashedMedia(this).size
             val builtAlbums = MediaRepo.sortAlbums(MediaRepo.buildAlbums(loaded), albumSort, pinned)
             runOnUiThread {
-                if (loaded == allItems && favs == favorites && pinned == pinnedAlbums &&
-                    excluded == excludedAlbums && trashed == trashedCount && allItems.isNotEmpty()
+                if (!(loaded == allItems && favs == favorites && pinned == pinnedAlbums &&
+                        excluded == excludedAlbums && allItems.isNotEmpty())
                 ) {
-                    return@runOnUiThread
+                    allItems = loaded
+                    favorites = favs
+                    pinnedAlbums = pinned
+                    excludedAlbums = excluded
+                    albums = builtAlbums
+                    ViewerActivity.knownAlbumNames = builtAlbums.map { it.name }
+                    refreshDisplay()
                 }
-                allItems = loaded
-                favorites = favs
-                pinnedAlbums = pinned
-                excludedAlbums = excluded
-                trashedCount = trashed
-                albums = builtAlbums
-                ViewerActivity.knownAlbumNames = builtAlbums.map { it.name }
-                refreshDisplay()
+            }
+            val trashed = MediaRepo.loadTrashedMedia(this).size
+            runOnUiThread {
+                if (trashed != trashedCount) {
+                    trashedCount = trashed
+                    if (activeTab == 1 && activeAlbum == null) {
+                        refreshDisplay()
+                    }
+                }
             }
         }
     }
