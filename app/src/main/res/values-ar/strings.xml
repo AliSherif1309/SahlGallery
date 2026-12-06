@@ -120,4 +120,25 @@
     <string name="cleanup_blurry">صور ضبابية ومظلمة</string>
     <string name="cleanup_keep_sharpest">الإبقاء · الأكثر حدة</string>
     <string name="cleanup_scanning_progress">جارٍ الفحص %1$d / %2$d…</string>
+    <string name="cleanup_duplicate_num">مكرر #%1$d</string>
+    <string name="album_pin">تثبيت</string>
+    <string name="album_unpin">إلغاء التثبيت</string>
+    <string name="back_cd">رجوع</string>
+    <string name="crash_report_title">تقرير عطل سهل</string>
+    <string name="crash_copy_report">نسخ التقرير</string>
+    <string name="crash_copied">تم النسخ</string>
+    <string name="crash_no_report">لا يوجد تقرير</string>
+    <string name="partial_access_banner">عرض الصور المحددة فقط</string>
+    <string name="partial_access_manage">إدارة</string>
+    <string name="editor_discard_annotations_title">مسح الرسومات؟</string>
+    <string name="editor_discard_annotations_msg">سيؤدي تطبيق القص أو التحويل إلى مسح الرسومات والتعليقات الحالية.</string>
+    <string name="editor_continue">متابعة</string>
+    <string name="editor_processing">جارٍ المعالجة…</string>
+    <string name="editor_save_failed">تعذر حفظ النسخة المعدلة</string>
+    <string name="settings_section_display">العرض</string>
+    <string name="settings_section_privacy">الخصوصية</string>
+    <string name="settings_section_updates">التحديثات</string>
+    <string name="settings_sahl_union">اتحاد سهل</string>
+    <string name="sahl_union_downloading">جارٍ تحميل %1$s…</string>
+    <string name="action_pdf">PDF</string>
 </resources>

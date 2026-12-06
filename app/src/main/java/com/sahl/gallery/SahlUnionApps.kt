@@ -74,7 +74,7 @@ object SahlUnionApps {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
                 setPadding(px(6), px(4), px(10), px(4))
-                alpha = if (info != null) 1f else 0.72f
+                alpha = if (info != null) 1f else 0.78f
                 setOnClickListener {
                     if (installedPkg != null) {
                         try { pm.getLaunchIntentForPackage(installedPkg)?.let { c.startActivity(it) } } catch (_: Exception) { }
@@ -92,14 +92,14 @@ object SahlUnionApps {
             } else {
                 val badge = FrameLayout(c).apply {
                     background = GradientDrawable().apply {
-                        setColor(0xFF0B3B30.toInt())
+                        setColor(SahlUi.emeraldDark(c))
                         cornerRadius = px(12).toFloat()
-                        setStroke(px(1), 0xFFD4AF37.toInt())
+                        setStroke(px(1).coerceAtLeast(1), SahlUi.gold(c))
                     }
                     addView(TextView(c).apply {
                         text = "⬇"
                         textSize = 17f
-                        setTextColor(0xFFF5C84C.toInt())
+                        setTextColor(SahlUi.gold(c))
                         gravity = Gravity.CENTER
                     }, FrameLayout.LayoutParams(-1, -1))
                 }
@@ -114,6 +114,7 @@ object SahlUnionApps {
             item.addView(TextView(c).apply {
                 text = label
                 textSize = 11f
+                SahlUi.applyFont(this)
                 setTextColor(if (info != null) textColor else Color.argb(190, Color.red(textColor), Color.green(textColor), Color.blue(textColor)))
                 maxLines = 1
                 gravity = Gravity.CENTER
@@ -130,23 +131,25 @@ object SahlUnionApps {
 
     private fun openLatestApk(c: Context, app: UnionApp, ar: Boolean) {
         val appCtx = c.applicationContext
+        val displayName = if (ar) app.ar else app.en
         Toast.makeText(
             appCtx,
-            if (ar) "جاري تحميل ${app.ar}..." else "Downloading Sahl ${app.en}...",
+            appCtx.getString(R.string.sahl_union_downloading, displayName),
             Toast.LENGTH_SHORT
         ).show()
 
         Thread {
             val fallback = "https://github.com/AliSherif1309/${app.repo}/releases/latest"
+            var con: HttpURLConnection? = null
             val target = try {
-                val con = (URL("https://api.github.com/repos/AliSherif1309/${app.repo}/releases/latest").openConnection() as HttpURLConnection).apply {
+                con = (URL("https://api.github.com/repos/AliSherif1309/${app.repo}/releases/latest").openConnection() as HttpURLConnection).apply {
                     connectTimeout = 5000
                     readTimeout = 5000
                     setRequestProperty("User-Agent", "SahlUnion")
                     setRequestProperty("Accept", "application/vnd.github+json")
                 }
                 if (con.responseCode in 200..299) {
-                    val body = con.inputStream.bufferedReader().readText()
+                    val body = con.inputStream.bufferedReader().use { it.readText() }
                     val assets = JSONObject(body).optJSONArray("assets")
                     var apkUrl: String? = null
                     if (assets != null) {
@@ -163,6 +166,8 @@ object SahlUnionApps {
                 } else fallback
             } catch (_: Exception) {
                 fallback
+            } finally {
+                con?.disconnect()
             }
 
             Handler(Looper.getMainLooper()).post {

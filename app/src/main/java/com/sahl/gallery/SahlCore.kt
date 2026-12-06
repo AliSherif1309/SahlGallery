@@ -10,7 +10,8 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.net.Uri
 import android.os.Bundle
-import android.widget.Button
+import android.view.View
+import android.view.WindowInsets
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -46,17 +47,31 @@ object SahlCore {
 
     fun chime(c: Context): Uri = Uri.parse("android.resource://${c.packageName}/raw/sahl_chime")
 
-    fun applySafeInsets(view: android.view.View, includeIme: Boolean = false) {
-        val l = view.paddingLeft; val t = view.paddingTop; val r = view.paddingRight; val b = view.paddingBottom
+    fun applySafeInsets(view: View, includeIme: Boolean = false) {
+        val l = view.paddingLeft
+        val t = view.paddingTop
+        val r = view.paddingRight
+        val b = view.paddingBottom
         view.setOnApplyWindowInsetsListener { v, insets ->
-            val mask = android.view.WindowInsets.Type.systemBars() or
-                android.view.WindowInsets.Type.displayCutout() or
-                (if (includeIme) android.view.WindowInsets.Type.ime() else 0)
+            val mask = WindowInsets.Type.statusBars() or
+                WindowInsets.Type.navigationBars() or
+                WindowInsets.Type.displayCutout() or
+                (if (includeIme) WindowInsets.Type.ime() else 0)
             val ins = insets.getInsets(mask)
             v.setPadding(l + ins.left, t + ins.top, r + ins.right, b + ins.bottom)
             insets
         }
-        view.requestApplyInsets()
+        if (view.isAttachedToWindow) {
+            view.requestApplyInsets()
+        } else {
+            view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    v.removeOnAttachStateChangeListener(this)
+                    v.requestApplyInsets()
+                }
+                override fun onViewDetachedFromWindow(v: View) = Unit
+            })
+        }
     }
 
     fun chimeChannel(c: Context, id: String, name: String, importance: Int = NotificationManager.IMPORTANCE_HIGH) =
@@ -74,20 +89,38 @@ object SahlCore {
 class SahlCrashActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val log = intent.getStringExtra("log") ?: "No report"
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 24, 40, 40) }
+        SahlUi.applyEdgeToEdge(this)
+        val log = intent.getStringExtra("log") ?: getString(R.string.crash_no_report)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(SahlUi.bg(this@SahlCrashActivity))
+            val p = SahlUi.dp(this@SahlCrashActivity, 20f)
+            setPadding(p, SahlUi.dp(this@SahlCrashActivity, 16f), p, p)
+        }
         SahlCore.applySafeInsets(box)
-        box.addView(TextView(this).apply { text = "Sahl crash report"; textSize = 22f })
-        box.addView(Button(this).apply {
-            text = "Copy report"
-            setOnClickListener {
-                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("crash", log))
-                Toast.makeText(this@SahlCrashActivity, "Copied", Toast.LENGTH_SHORT).show()
+        box.addView(TextView(this).apply {
+            text = getString(R.string.crash_report_title)
+            textSize = 20f
+            SahlUi.applyFont(this, bold = true)
+            setTextColor(SahlUi.text(this@SahlCrashActivity))
+            setPadding(0, 0, 0, SahlUi.dp(this@SahlCrashActivity, 12f))
+        })
+        box.addView(SahlUi.pillButton(this, getString(R.string.crash_copy_report), filled = true) {
+            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("crash", log))
+            Toast.makeText(this@SahlCrashActivity, R.string.crash_copied, Toast.LENGTH_SHORT).show()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                bottomMargin = SahlUi.dp(this@SahlCrashActivity, 12f)
             }
         })
         box.addView(
             ScrollView(this).apply {
-                addView(TextView(this@SahlCrashActivity).apply { text = log; textSize = 11f; setTextIsSelectable(true) })
+                addView(TextView(this@SahlCrashActivity).apply {
+                    text = log
+                    textSize = 11f
+                    setTextColor(SahlUi.sub(this@SahlCrashActivity))
+                    setTextIsSelectable(true)
+                })
             },
             LinearLayout.LayoutParams(-1, 0, 1f)
         )
