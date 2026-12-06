@@ -140,8 +140,8 @@ class GalleryToolsHubTest {
         assertEquals(52_428_800L, targetPrefs.getLong("cleanup_min_bytes", 0L))
         assertEquals(1.75f, targetPrefs.getFloat("preview_scale", 0f), 0.0001f)
         assertEquals("Family Trips", targetPrefs.getString("default_album", ""))
-        assertEquals(setOf("Camera", "Trips"), targetPrefs.getStringSet("pinned_albums", emptySet()))
-        assertEquals(setOf("WhatsApp Images"), targetPrefs.getStringSet("excluded_albums", emptySet()))
+        assertEquals(setOf("Camera", "Trips"), targetPrefs.getStringSet("pinned_albums", mutableSetOf()))
+        assertEquals(setOf("WhatsApp Images"), targetPrefs.getStringSet("excluded_albums", mutableSetOf()))
     }
 
     @Test
