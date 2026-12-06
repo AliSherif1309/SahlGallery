@@ -2,7 +2,6 @@ package com.sahl.gallery
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -11,7 +10,6 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.database.ContentObserver
 import android.graphics.Color
-import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -20,15 +18,12 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Parcelable
 import android.provider.MediaStore
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -44,34 +39,60 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
-    private var dark = false
+    private enum class AlbumType { ALL_IMAGES, FAVORITES, VAULT, TRASH, FOLDER }
+
+    private data class AlbumCardModel(
+        val type: AlbumType,
+        val bucketName: String?,
+        val displayTitle: String,
+        val count: Int,
+        val coverItem: MediaItem?,
+        val isPinned: Boolean = false,
+        val isExcluded: Boolean = false
+    )
+
     private var allItems: List<MediaItem> = emptyList()
     private var albums: List<Album> = emptyList()
+    private var albumCards: List<AlbumCardModel> = emptyList()
     private var timelineEntries: List<TimelineEntry> = emptyList()
     private var visibleMedia: List<MediaItem> = emptyList()
     private var favorites: Set<Long> = emptySet()
     private var pinnedAlbums: MutableSet<String> = mutableSetOf()
     private var excludedAlbums: MutableSet<String> = mutableSetOf()
     private var trashedCount: Int = 0
+    private var vaultCount: Int = 0
     private var memoriesDismissed: Boolean = false
+    private var partialAccessDismissed: Boolean = false
 
     private var activeTab = 0 // 0 = Photos, 1 = Albums, 2 = Search
-    private var activeAlbum: String? = null
+    private var activeAlbumType: AlbumType? = null
+    private var activeAlbumBucket: String? = null
+    private var activeAlbumTitle: String? = null
     private var activeFilter = MediaFilter.ALL
     private var photoSort = PhotoSort.NEWEST
     private var albumSort = AlbumSort.COUNT
     private var searchQuery = ""
     private var gridCols = 3
+    private var tileSizePx = 0
+    private var albumCoverSizePx = 0
     private var albumsScrollState: Parcelable? = null
 
     private val selectedIds = LinkedHashSet<Long>()
     private var isPickMode = false
+    private val scrubDateFormat by lazy { SimpleDateFormat("MMM yyyy", Locale.getDefault()) }
 
     private lateinit var permissionOverlay: LinearLayout
+    private lateinit var partialAccessStrip: LinearLayout
     private lateinit var topTitle: TextView
-    private lateinit var btnBackAlbum: TextView
+    private lateinit var btnBackAlbum: ImageView
     private lateinit var btnSort: ImageView
     private lateinit var selectionBar: LinearLayout
 
@@ -114,12 +135,10 @@ class MainActivity : ComponentActivity() {
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { granted ->
-        if (granted.values.any { it }) {
-            permissionOverlay.visibility = View.GONE
+    ) { _ ->
+        updatePermissionUi()
+        if (hasMediaPermission()) {
             reloadMedia()
-        } else {
-            permissionOverlay.visibility = View.VISIBLE
         }
     }
 
@@ -142,26 +161,23 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
+        SahlUi.applyEdgeToEdge(this)
         Updater.scheduleDaily(this)
 
         val act = intent?.action
         isPickMode = act == Intent.ACTION_PICK || act == Intent.ACTION_GET_CONTENT
-        dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         val sp = getSharedPreferences("sahl_gallery_prefs", MODE_PRIVATE)
         gridCols = sp.getInt("grid_cols", 3).coerceIn(2, 5)
         photoSort = PhotoSort.fromId(sp.getInt("photo_sort", PhotoSort.NEWEST.id))
         albumSort = AlbumSort.fromId(sp.getInt("album_sort", AlbumSort.COUNT.id))
         pinnedAlbums = MediaRepo.getPinnedAlbums(this)
+        recomputeTileSizes()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
-                    selectedIds.isNotEmpty() -> {
-                        selectedIds.clear()
-                        updateSelectionBar()
-                        recycler.adapter?.notifyDataSetChanged()
-                    }
-                    activeAlbum != null -> exitAlbum()
+                    selectedIds.isNotEmpty() -> clearSelection()
+                    activeAlbumType != null -> exitAlbum()
                     else -> {
                         isEnabled = false
                         onBackPressedDispatcher.onBackPressed()
@@ -186,11 +202,10 @@ class MainActivity : ComponentActivity() {
             registerReceiver(mediaSavedReceiver, savedFilter, "com.sahl.permission.UNION", null)
         }
 
+        updatePermissionUi()
         if (hasMediaPermission()) {
-            permissionOverlay.visibility = View.GONE
             reloadMedia()
         } else {
-            permissionOverlay.visibility = View.VISIBLE
             requestMediaPermissions()
         }
     }
@@ -200,11 +215,20 @@ class MainActivity : ComponentActivity() {
         val newCols = getSharedPreferences("sahl_gallery_prefs", MODE_PRIVATE).getInt("grid_cols", gridCols).coerceIn(2, 5)
         if (newCols != gridCols) {
             gridCols = newCols
+            recomputeTileSizes()
             applyLayoutManager()
+            refreshVisibleTileSizes()
         }
+        updatePermissionUi()
         if (hasMediaPermission()) {
             reloadMedia()
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        recomputeTileSizes()
+        refreshVisibleTileSizes()
     }
 
     override fun onDestroy() {
@@ -219,27 +243,95 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun requiredPermissions(): Array<String> =
+    private fun recomputeTileSizes() {
+        val w = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+        val dp = resources.displayMetrics.density
+        tileSizePx = (w / gridCols).coerceAtLeast(1)
+        albumCoverSizePx = (w / 2 - (24 * dp).toInt()).coerceAtLeast((80 * dp).toInt())
+    }
+
+    private fun refreshVisibleTileSizes() {
+        for (i in 0 until recycler.childCount) {
+            val child = recycler.getChildAt(i)
+            val holder = recycler.getChildViewHolder(child)
+            when (holder) {
+                is TimelineAdapter.ItemVH -> {
+                    val lp = holder.box.layoutParams
+                    if (lp != null && (lp.width != tileSizePx || lp.height != tileSizePx)) {
+                        lp.width = tileSizePx
+                        lp.height = tileSizePx
+                        holder.box.layoutParams = lp
+                    }
+                }
+                is AlbumAdapter.VH -> {
+                    val lp = holder.img.layoutParams
+                    if (lp != null && lp.height != albumCoverSizePx) {
+                        lp.height = albumCoverSizePx
+                        holder.img.layoutParams = lp
+                    }
+                }
+            }
+        }
+        recycler.recycledViewPool.clear()
+        recycler.adapter?.notifyDataSetChanged()
+    }
+
+    private fun requiredPermissions(): Array<String> = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+        )
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO
+        )
+        else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+    }
+
+    private fun hasFullMediaPermission(): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
         } else {
-            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
         }
 
-    private fun hasMediaPermission(): Boolean =
-        requiredPermissions().any { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
+    private fun isPartialMediaAccess(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            !hasFullMediaPermission() &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasMediaPermission(): Boolean = hasFullMediaPermission() || isPartialMediaAccess()
+
+    private fun updatePermissionUi() {
+        val granted = hasMediaPermission()
+        permissionOverlay.visibility = if (granted) View.GONE else View.VISIBLE
+        if (hasFullMediaPermission()) {
+            partialAccessDismissed = false
+        }
+        partialAccessStrip.visibility = if (isPartialMediaAccess() && !partialAccessDismissed) View.VISIBLE else View.GONE
+    }
 
     private fun requestMediaPermissions() {
         permLauncher.launch(requiredPermissions())
     }
 
+    private fun clearSelection() {
+        if (selectedIds.isEmpty()) return
+        selectedIds.clear()
+        updateSelectionBar()
+        recycler.adapter?.notifyDataSetChanged()
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun buildUi() {
         val dp = resources.displayMetrics.density
-        val bg = if (dark) Color.parseColor("#111315") else Color.parseColor("#F5F6F5")
-        val cardBg = if (dark) Color.parseColor("#1C2023") else Color.WHITE
-        val textPrimary = if (dark) Color.WHITE else Color.parseColor("#14171A")
-        val accent = Color.parseColor("#0E6B4E")
+        val bg = SahlUi.bg(this)
+        val cardBg = SahlUi.card(this)
+        val textPrimary = SahlUi.text(this)
+        val textSecondary = SahlUi.sub(this)
+        val accent = SahlUi.emerald(this)
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(bg)
@@ -253,62 +345,32 @@ class MainActivity : ComponentActivity() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding((16 * dp).toInt(), (12 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+            setPadding((12 * dp).toInt(), (10 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
         }
-        btnBackAlbum = TextView(this).apply {
-            text = "←"
-            textSize = 22f
-            setTextColor(textPrimary)
+        btnBackAlbum = SahlUi.backButton(this, textPrimary) { exitAlbum() }.apply {
             visibility = View.GONE
-            setPadding(0, (4 * dp).toInt(), (14 * dp).toInt(), (4 * dp).toInt())
-            setOnClickListener { exitAlbum() }
         }
         topTitle = TextView(this).apply {
             text = getString(R.string.app_name)
             textSize = 20f
-            typeface = Typeface.DEFAULT_BOLD
+            SahlUi.applyFont(this, bold = true)
             setTextColor(textPrimary)
+            setPadding((4 * dp).toInt(), 0, 0, 0)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
-        val iconSz = (36 * dp).toInt()
-        val iconPad = (7 * dp).toInt()
-        btnSort = ImageView(this).apply {
-            setImageResource(R.drawable.ic_sahl_sort)
-            setColorFilter(textPrimary)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(iconPad, iconPad, iconPad, iconPad)
-            layoutParams = LinearLayout.LayoutParams(iconSz, iconSz)
-            setOnClickListener { showSortDialog() }
+        btnSort = SahlUi.iconButton(this, R.drawable.ic_sahl_sort, textPrimary, getString(R.string.sort_by)) {
+            showSortDialog()
         }
-        val btnCleanup = ImageView(this).apply {
-            setImageResource(R.drawable.ic_sahl_cleaner)
-            setColorFilter(textPrimary)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(iconPad, iconPad, iconPad, iconPad)
-            layoutParams = LinearLayout.LayoutParams(iconSz, iconSz)
-            setOnClickListener {
-                viewerLauncher.launch(Intent(this@MainActivity, CleanupActivity::class.java))
-            }
+        val btnCleanup = SahlUi.iconButton(this, R.drawable.ic_sahl_cleaner, textPrimary, getString(R.string.cleanup_title)) {
+            viewerLauncher.launch(Intent(this@MainActivity, CleanupActivity::class.java))
         }
-        val btnCamera = ImageView(this).apply {
-            setImageResource(R.drawable.ic_sahl_camera)
-            setColorFilter(textPrimary)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(iconPad, iconPad, iconPad, iconPad)
-            layoutParams = LinearLayout.LayoutParams(iconSz, iconSz)
-            setOnClickListener {
-                val launch = packageManager.getLaunchIntentForPackage("com.sahl.camera")
-                    ?: Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
-                try { startActivity(launch) } catch (_: Exception) { }
-            }
+        val btnCamera = SahlUi.iconButton(this, R.drawable.ic_sahl_camera, textPrimary) {
+            val launch = packageManager.getLaunchIntentForPackage("com.sahl.camera")
+                ?: Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+            try { startActivity(launch) } catch (_: Exception) { }
         }
-        val btnSettings = ImageView(this).apply {
-            setImageResource(R.drawable.ic_sahl_settings)
-            setColorFilter(textPrimary)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(iconPad, iconPad, iconPad, iconPad)
-            layoutParams = LinearLayout.LayoutParams(iconSz, iconSz)
-            setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
+        val btnSettings = SahlUi.iconButton(this, R.drawable.ic_sahl_settings, textPrimary, getString(R.string.settings_title)) {
+            startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
         }
         topBar.addView(btnBackAlbum)
         topBar.addView(topTitle)
@@ -317,6 +379,50 @@ class MainActivity : ComponentActivity() {
         topBar.addView(btnCamera)
         topBar.addView(btnSettings)
         col.addView(topBar)
+
+        // Android 14+ Partial Access Compact Dismissible Strip
+        partialAccessStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                setColor(SahlUi.tonal(this@MainActivity))
+                cornerRadius = 14 * dp
+                setStroke((1 * dp).toInt().coerceAtLeast(1), SahlUi.line(this@MainActivity))
+            }
+            setPadding((12 * dp).toInt(), (7 * dp).toInt(), (8 * dp).toInt(), (7 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins((12 * dp).toInt(), 0, (12 * dp).toInt(), (6 * dp).toInt())
+            }
+        }
+        partialAccessStrip.addView(TextView(this).apply {
+            text = getString(R.string.partial_access_banner)
+            textSize = 12.5f
+            SahlUi.applyFont(this)
+            setTextColor(textPrimary)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                marginEnd = (8 * dp).toInt()
+            }
+        })
+        partialAccessStrip.addView(SahlUi.pillButton(
+            c = this,
+            label = getString(R.string.partial_access_manage),
+            filled = true,
+            compact = true
+        ) {
+            requestMediaPermissions()
+        })
+        partialAccessStrip.addView(TextView(this).apply {
+            text = "✕"
+            textSize = 14f
+            setTextColor(textSecondary)
+            setPadding((10 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt())
+            setOnClickListener {
+                partialAccessDismissed = true
+                partialAccessStrip.visibility = View.GONE
+            }
+        })
+        col.addView(partialAccessStrip)
 
         // Multi-select Bar
         selectionBar = LinearLayout(this).apply {
@@ -328,28 +434,24 @@ class MainActivity : ComponentActivity() {
         }
         selectionCountText = TextView(this).apply {
             textSize = 14.5f
-            typeface = Typeface.DEFAULT_BOLD
+            SahlUi.applyFont(this, bold = true)
             setTextColor(Color.WHITE)
             setPadding(0, 0, (10 * dp).toInt(), 0)
         }
         fun selBtn(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
             text = label
             textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
+            SahlUi.applyFont(this, bold = true)
             setTextColor(Color.WHITE)
             setPadding((9 * dp).toInt(), (5 * dp).toInt(), (9 * dp).toInt(), (5 * dp).toInt())
             setOnClickListener { onClick() }
         }
         val btnSelMoveCopy = selBtn("📁 ${getString(R.string.action_move_to)}") { moveOrCopySelected() }
-        btnSelPdf = selBtn("📄 PDF") { exportPdfSelected() }
+        btnSelPdf = selBtn("📄 ${getString(R.string.action_pdf)}") { exportPdfSelected() }
         btnSelCollage = selBtn("🖼 ${getString(R.string.create_collage)}") { createCollageSelected() }
         val btnSelShare = selBtn("↗ ${getString(R.string.action_share)}") { shareSelected() }
         val btnSelDelete = selBtn(getString(R.string.action_delete)) { trashSelected() }
-        val btnSelClear = selBtn("✕") {
-            selectedIds.clear()
-            updateSelectionBar()
-            recycler.adapter?.notifyDataSetChanged()
-        }
+        val btnSelClear = selBtn("✕") { clearSelection() }
         val selRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -376,11 +478,13 @@ class MainActivity : ComponentActivity() {
         searchInput = EditText(this).apply {
             hint = getString(R.string.search_hint)
             textSize = 14.5f
+            SahlUi.applyFont(this)
             setTextColor(textPrimary)
-            setHintTextColor(Color.GRAY)
+            setHintTextColor(textSecondary)
             background = GradientDrawable().apply {
                 setColor(cardBg)
-                cornerRadius = 12 * dp
+                cornerRadius = 14 * dp
+                setStroke((1 * dp).toInt().coerceAtLeast(1), SahlUi.line(this@MainActivity))
             }
             setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), (10 * dp).toInt())
             addTextChangedListener(object : TextWatcher {
@@ -408,8 +512,8 @@ class MainActivity : ComponentActivity() {
                 tag = f
                 text = getString(strRes)
                 textSize = 12.5f
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+                SahlUi.applyFont(this, bold = true)
+                setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
                 layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = (6 * dp).toInt() }
                 setOnClickListener {
                     activeFilter = f
@@ -420,23 +524,28 @@ class MainActivity : ComponentActivity() {
             filterRow.addView(chip)
         }
         searchBarContainer.addView(searchInput)
-        searchBarContainer.addView(filterRow)
+        searchBarContainer.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(filterRow)
+        })
         col.addView(searchBarContainer)
 
         // Empty State
         emptyText = TextView(this).apply {
             text = getString(R.string.empty_media)
             textSize = 15f
-            setTextColor(Color.GRAY)
+            SahlUi.applyFont(this)
+            setTextColor(textSecondary)
             gravity = Gravity.CENTER
             visibility = View.GONE
+            setPadding((24 * dp).toInt(), (48 * dp).toInt(), (24 * dp).toInt(), (48 * dp).toInt())
         }
         col.addView(emptyText)
 
         // Pinch-to-resize grid columns on RecyclerView
         val scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleEnd(detector: ScaleGestureDetector) {
-                if (activeTab == 1 && activeAlbum == null) return
+                if (activeTab == 1 && activeAlbumType == null) return
                 val next = if (detector.scaleFactor > 1.1f) {
                     (gridCols - 1).coerceAtLeast(2)
                 } else if (detector.scaleFactor < 0.9f) {
@@ -445,8 +554,9 @@ class MainActivity : ComponentActivity() {
                 if (next != gridCols) {
                     gridCols = next
                     getSharedPreferences("sahl_gallery_prefs", MODE_PRIVATE).edit().putInt("grid_cols", gridCols).apply()
+                    recomputeTileSizes()
                     applyLayoutManager()
-                    recycler.adapter?.notifyDataSetChanged()
+                    refreshVisibleTileSizes()
                 }
             }
         })
@@ -475,39 +585,42 @@ class MainActivity : ComponentActivity() {
                 if (timelineEntries.isNotEmpty()) {
                     val pos = (fraction * (timelineEntries.size - 1)).toInt().coerceIn(0, timelineEntries.size - 1)
                     (recycler.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(pos, 0)
-                    val sec = when (val e = timelineEntries[pos]) {
-                        is TimelineEntry.Item -> e.media.dateAddedSec
-                        is TimelineEntry.Header -> visibleMedia.firstOrNull()?.dateAddedSec ?: 0L
-                        is TimelineEntry.Memories -> e.items.firstOrNull()?.dateAddedSec ?: 0L
-                    }
-                    if (sec > 0L) {
-                        label = java.text.SimpleDateFormat("MMM yyyy", java.util.Locale.getDefault())
-                            .format(java.util.Date(sec * 1000L))
+                    label = when (val e = timelineEntries[pos]) {
+                        is TimelineEntry.Header -> e.title
+                        is TimelineEntry.Item -> formatScrubDate(e.media.dateAddedSec)
+                        is TimelineEntry.Memories -> e.yearsAgoText.ifBlank {
+                            e.items.firstOrNull()?.let { formatScrubDate(it.dateAddedSec) } ?: ""
+                        }
                     }
                 }
             }
         }
         val recyclerWrap = FrameLayout(this)
         recyclerWrap.addView(recycler, FrameLayout.LayoutParams(-1, -1))
-        recyclerWrap.addView(dateScrubber, FrameLayout.LayoutParams((44 * dp).toInt(), -1, Gravity.END))
+        // Wide enough (180dp) so the floating date pill never clips; hit-testing stays restricted to the narrow edge handle.
+        recyclerWrap.addView(dateScrubber, FrameLayout.LayoutParams((180 * dp).toInt(), -1, Gravity.END))
         col.addView(recyclerWrap, LinearLayout.LayoutParams(-1, 0, 1f))
 
         // Bottom Navigation Bar
+        col.addView(SahlUi.divider(this))
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(cardBg)
-            setPadding(0, (8 * dp).toInt(), 0, (12 * dp).toInt())
+            setPadding(0, (8 * dp).toInt(), 0, (10 * dp).toInt())
         }
         fun navTab(label: String, tabIdx: Int) = TextView(this).apply {
             text = label
             textSize = 13.5f
-            typeface = Typeface.DEFAULT_BOLD
+            SahlUi.applyFont(this, bold = true)
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             setPadding(0, (6 * dp).toInt(), 0, (6 * dp).toInt())
             setOnClickListener {
+                clearSelection()
                 activeTab = tabIdx
-                activeAlbum = null
+                activeAlbumType = null
+                activeAlbumBucket = null
+                activeAlbumTitle = null
                 updateNavTabs()
                 refreshDisplay()
             }
@@ -531,15 +644,13 @@ class MainActivity : ComponentActivity() {
         permissionOverlay.addView(TextView(this).apply {
             text = getString(R.string.permission_needed)
             textSize = 16f
+            SahlUi.applyFont(this)
             setTextColor(textPrimary)
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, (16 * dp).toInt())
+            setPadding(0, 0, 0, (18 * dp).toInt())
         })
-        permissionOverlay.addView(Button(this).apply {
-            text = getString(R.string.grant_permission)
-            setBackgroundColor(accent)
-            setTextColor(Color.WHITE)
-            setOnClickListener { requestMediaPermissions() }
+        permissionOverlay.addView(SahlUi.pillButton(this, getString(R.string.grant_permission), filled = true) {
+            requestMediaPermissions()
         })
         root.addView(permissionOverlay, FrameLayout.LayoutParams(-1, -1))
 
@@ -549,9 +660,12 @@ class MainActivity : ComponentActivity() {
         applyLayoutManager()
     }
 
+    private fun formatScrubDate(dateSec: Long): String =
+        if (dateSec > 0L) scrubDateFormat.format(Date(dateSec * 1000L)) else ""
+
     private fun updateNavTabs() {
-        val accent = Color.parseColor("#0E6B4E")
-        val idle = Color.GRAY
+        val accent = SahlUi.emerald(this)
+        val idle = SahlUi.sub(this)
         tabPhotos.setTextColor(if (activeTab == 0) accent else idle)
         tabAlbums.setTextColor(if (activeTab == 1) accent else idle)
         tabSearch.setTextColor(if (activeTab == 2) accent else idle)
@@ -559,29 +673,32 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateSearchBarVisibility() {
-        val inAlbumsList = activeTab == 1 && activeAlbum == null
+        val inAlbumsList = activeTab == 1 && activeAlbumType == null
         val inSearchTab = activeTab == 2
         searchBarContainer.visibility = if (inAlbumsList || inSearchTab) View.VISIBLE else View.GONE
         filterRow.visibility = if (inSearchTab) View.VISIBLE else View.GONE
     }
 
     private fun updateFilterChips() {
-        val accent = Color.parseColor("#0E6B4E")
-        val idleBg = if (dark) Color.parseColor("#24282C") else Color.parseColor("#E3E6E8")
+        val accent = SahlUi.emerald(this)
+        val idleBg = SahlUi.tonal(this)
+        val idleText = SahlUi.text(this)
+        val strokeColor = SahlUi.line(this)
         val dp = resources.displayMetrics.density
         for (i in 0 until filterRow.childCount) {
             val v = filterRow.getChildAt(i) as? TextView ?: continue
             val selected = v.tag == activeFilter
-            v.setTextColor(if (selected) Color.WHITE else if (dark) Color.LTGRAY else Color.DKGRAY)
+            v.setTextColor(if (selected) Color.WHITE else idleText)
             v.background = GradientDrawable().apply {
                 setColor(if (selected) accent else idleBg)
-                cornerRadius = 14 * dp
+                cornerRadius = 16 * dp
+                if (!selected) setStroke((1 * dp).toInt().coerceAtLeast(1), strokeColor)
             }
         }
     }
 
     private fun applyLayoutManager() {
-        val inAlbumsGrid = activeTab == 1 && activeAlbum == null
+        val inAlbumsGrid = activeTab == 1 && activeAlbumType == null
         val cols = if (inAlbumsGrid) 2 else gridCols
         val existing = recycler.layoutManager as? GridLayoutManager
         if (existing != null && existing.spanCount == cols) {
@@ -646,15 +763,17 @@ class MainActivity : ComponentActivity() {
             val pinned = MediaRepo.getPinnedAlbums(this)
             val excluded = MediaRepo.getExcludedAlbums(this).toMutableSet()
             val builtAlbums = MediaRepo.sortAlbums(MediaRepo.buildAlbums(loaded), albumSort, pinned)
+            val vaultSz = MediaRepo.listVaultFiles(this).size
             runOnUiThread {
                 if (!(loaded == allItems && favs == favorites && pinned == pinnedAlbums &&
-                        excluded == excludedAlbums && allItems.isNotEmpty())
+                        excluded == excludedAlbums && vaultSz == vaultCount && allItems.isNotEmpty())
                 ) {
                     allItems = loaded
                     favorites = favs
                     pinnedAlbums = pinned
                     excludedAlbums = excluded
                     albums = builtAlbums
+                    vaultCount = vaultSz
                     ViewerActivity.knownAlbumNames = builtAlbums.map { it.name }
                     refreshDisplay()
                 }
@@ -663,7 +782,7 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
                 if (trashed != trashedCount) {
                     trashedCount = trashed
-                    if (activeTab == 1 && activeAlbum == null) {
+                    if (activeTab == 1 && activeAlbumType == null) {
                         refreshDisplay()
                     }
                 }
@@ -671,14 +790,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun openAlbum(name: String) {
+    private fun openAlbum(type: AlbumType, bucket: String?, title: String) {
+        clearSelection()
         albumsScrollState = recycler.layoutManager?.onSaveInstanceState()
-        activeAlbum = name
+        activeAlbumType = type
+        activeAlbumBucket = bucket
+        activeAlbumTitle = title
         refreshDisplay()
     }
 
     private fun exitAlbum() {
-        activeAlbum = null
+        clearSelection()
+        activeAlbumType = null
+        activeAlbumBucket = null
+        activeAlbumTitle = null
         refreshDisplay()
         albumsScrollState?.let { state ->
             recycler.post { recycler.layoutManager?.onRestoreInstanceState(state) }
@@ -687,50 +812,87 @@ class MainActivity : ComponentActivity() {
 
     private fun showSortDialog() {
         val sp = getSharedPreferences("sahl_gallery_prefs", MODE_PRIVATE)
-        if (activeTab == 1 && activeAlbum == null) {
-            val labels = arrayOf(
+        if (activeTab == 1 && activeAlbumType == null) {
+            val labels = listOf(
                 getString(R.string.sort_most_items),
                 getString(R.string.sort_name),
                 getString(R.string.sort_newest)
             )
-            AlertDialog.Builder(this)
-                .setTitle(R.string.sort_by)
-                .setSingleChoiceItems(labels, albumSort.id) { dlg, which ->
-                    albumSort = AlbumSort.fromId(which)
-                    sp.edit().putInt("album_sort", albumSort.id).apply()
-                    albums = MediaRepo.sortAlbums(albums, albumSort, pinnedAlbums)
-                    refreshDisplay()
-                    dlg.dismiss()
-                }.show()
+            SahlUi.showBottomSheetPicker(this, getString(R.string.sort_by), labels, albumSort.id) { which ->
+                albumSort = AlbumSort.fromId(which)
+                sp.edit().putInt("album_sort", albumSort.id).apply()
+                albums = MediaRepo.sortAlbums(albums, albumSort, pinnedAlbums)
+                refreshDisplay()
+            }
         } else {
-            val labels = arrayOf(
+            val labels = listOf(
                 getString(R.string.sort_newest),
                 getString(R.string.sort_oldest),
                 getString(R.string.sort_largest),
                 getString(R.string.sort_name)
             )
-            AlertDialog.Builder(this)
-                .setTitle(R.string.sort_by)
-                .setSingleChoiceItems(labels, photoSort.id) { dlg, which ->
-                    photoSort = PhotoSort.fromId(which)
-                    sp.edit().putInt("photo_sort", photoSort.id).apply()
-                    refreshDisplay()
-                    dlg.dismiss()
-                }.show()
+            SahlUi.showBottomSheetPicker(this, getString(R.string.sort_by), labels, photoSort.id) { which ->
+                photoSort = PhotoSort.fromId(which)
+                sp.edit().putInt("photo_sort", photoSort.id).apply()
+                refreshDisplay()
+            }
         }
     }
 
+    private fun buildAlbumCardSnapshot(): List<AlbumCardModel> {
+        val q = searchQuery.trim()
+        val sortedAlbums = MediaRepo.sortAlbums(albums, albumSort, pinnedAlbums)
+        val filtered = if (q.isEmpty()) sortedAlbums else sortedAlbums.filter { it.name.contains(q, ignoreCase = true) }
+        val result = ArrayList<AlbumCardModel>(filtered.size + 4)
+
+        if (q.isEmpty()) {
+            var imgCount = 0
+            var imgCover: MediaItem? = null
+            var favCover: MediaItem? = null
+            var favCount = 0
+            for (item in allItems) {
+                if (!item.isVideo) {
+                    imgCount++
+                    if (imgCover == null) imgCover = item
+                }
+                if (favorites.contains(item.id)) {
+                    favCount++
+                    if (favCover == null) favCover = item
+                }
+            }
+            result.add(AlbumCardModel(AlbumType.ALL_IMAGES, null, getString(R.string.all_images_album), imgCount, imgCover))
+            result.add(AlbumCardModel(AlbumType.FAVORITES, null, getString(R.string.favorites_album), favCount, favCover))
+            result.add(AlbumCardModel(AlbumType.VAULT, null, getString(R.string.vault_album), vaultCount, null))
+            result.add(AlbumCardModel(AlbumType.TRASH, null, getString(R.string.trash_title), trashedCount, null))
+        }
+
+        for (album in filtered) {
+            result.add(
+                AlbumCardModel(
+                    type = AlbumType.FOLDER,
+                    bucketName = album.name,
+                    displayTitle = album.name,
+                    count = album.count,
+                    coverItem = album.coverItem,
+                    isPinned = pinnedAlbums.contains(album.name),
+                    isExcluded = excludedAlbums.contains(album.name)
+                )
+            )
+        }
+        return result
+    }
+
     private fun refreshDisplay() {
-        btnBackAlbum.visibility = if (activeAlbum != null) View.VISIBLE else View.GONE
+        btnBackAlbum.visibility = if (activeAlbumType != null) View.VISIBLE else View.GONE
         btnSort.visibility = if (activeTab == 0 || activeTab == 1) View.VISIBLE else View.GONE
         updateSearchBarVisibility()
-        topTitle.text = activeAlbum ?: getString(R.string.app_name)
+        topTitle.text = activeAlbumTitle ?: getString(R.string.app_name)
         applyLayoutManager()
 
-        if (activeTab == 1 && activeAlbum == null) {
+        if (activeTab == 1 && activeAlbumType == null) {
             emptyText.visibility = View.GONE
             dateScrubber.visibility = View.GONE
-            albums = MediaRepo.sortAlbums(albums, albumSort, pinnedAlbums)
+            albumCards = buildAlbumCardSnapshot()
             if (recycler.adapter is AlbumAdapter) {
                 recycler.adapter?.notifyDataSetChanged()
             } else {
@@ -739,12 +901,15 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        val rawSource = when {
-            activeAlbum == getString(R.string.all_images_album) -> allItems.filter { !it.isVideo }
-            activeAlbum == getString(R.string.favorites_album) -> allItems.filter { favorites.contains(it.id) }
-            activeAlbum != null -> allItems.filter { it.bucket == activeAlbum }
-            activeTab == 2 -> MediaRepo.filterItems(allItems, activeFilter, searchQuery, favorites)
-            else -> MediaRepo.filterOutExcluded(allItems, excludedAlbums)
+        val rawSource = when (activeAlbumType) {
+            AlbumType.ALL_IMAGES -> allItems.filter { !it.isVideo }
+            AlbumType.FAVORITES -> allItems.filter { favorites.contains(it.id) }
+            AlbumType.FOLDER -> allItems.filter { it.bucket == activeAlbumBucket }
+            else -> if (activeTab == 2) {
+                MediaRepo.filterItems(allItems, activeFilter, searchQuery, favorites)
+            } else {
+                MediaRepo.filterOutExcluded(allItems, excludedAlbums)
+            }
         }
 
         val sorted = MediaRepo.sortMedia(rawSource, photoSort)
@@ -755,13 +920,13 @@ class MainActivity : ComponentActivity() {
             sorted.map { TimelineEntry.Item(it) }
         }
         val entries = ArrayList<TimelineEntry>(grouped.size + 1)
-        if (activeTab == 0 && activeAlbum == null && !memoriesDismissed) {
+        if (activeTab == 0 && activeAlbumType == null && !memoriesDismissed) {
             val memories = MediaRepo.findOnThisDay(sorted)
             if (memories.isNotEmpty()) {
-                val cal = java.util.Calendar.getInstance()
-                val curY = cal.get(java.util.Calendar.YEAR)
+                val cal = Calendar.getInstance()
+                val curY = cal.get(Calendar.YEAR)
                 cal.timeInMillis = memories.first().dateAddedSec * 1000L
-                val yrs = (curY - cal.get(java.util.Calendar.YEAR)).coerceAtLeast(1)
+                val yrs = (curY - cal.get(Calendar.YEAR)).coerceAtLeast(1)
                 entries.add(TimelineEntry.Memories(memories, getString(R.string.years_ago, yrs)))
             }
         }
@@ -799,33 +964,37 @@ class MainActivity : ComponentActivity() {
     private fun moveOrCopySelected() {
         val items = selectedMediaList()
         if (items.isEmpty()) return
-        val actions = arrayOf(getString(R.string.action_move_to), getString(R.string.action_copy_to))
-        AlertDialog.Builder(this)
-            .setItems(actions) { _, actIdx ->
-                val move = actIdx == 0
-                val existing = (albums.map { it.name } + listOf("SahlGallery", "Camera", "Pictures"))
-                    .distinct()
-                    .filter { it.isNotBlank() }
-                val choices = existing + getString(R.string.new_album)
-                AlertDialog.Builder(this)
-                    .setTitle(actions[actIdx])
-                    .setItems(choices.toTypedArray()) { _, idx ->
-                        if (idx == choices.lastIndex) {
-                            val input = EditText(this).apply { hint = getString(R.string.new_album_hint) }
-                            AlertDialog.Builder(this)
-                                .setTitle(R.string.new_album)
-                                .setView(input)
-                                .setPositiveButton(android.R.string.ok) { _, _ ->
-                                    val name = input.text.toString().trim()
-                                    if (name.isNotEmpty()) executeBatchTransfer(items, name, move)
-                                }
-                                .setNegativeButton(android.R.string.cancel, null)
-                                .show()
-                        } else {
-                            executeBatchTransfer(items, choices[idx], move)
-                        }
-                    }.show()
-            }.show()
+        val actions = listOf(getString(R.string.action_move_to), getString(R.string.action_copy_to))
+        SahlUi.showBottomSheetPicker(this, getString(R.string.action_move_to), actions) { actIdx ->
+            val move = actIdx == 0
+            val existing = (albums.map { it.name } + listOf("SahlGallery", "Camera", "Pictures"))
+                .distinct()
+                .filter { it.isNotBlank() }
+            val choices = existing + getString(R.string.new_album)
+            SahlUi.showBottomSheetPicker(this, actions[actIdx], choices) { idx ->
+                if (idx == choices.lastIndex) {
+                    val input = EditText(this).apply {
+                        hint = getString(R.string.new_album_hint)
+                        setTextColor(SahlUi.text(this@MainActivity))
+                        setHintTextColor(SahlUi.sub(this@MainActivity))
+                        SahlUi.applyFont(this)
+                    }
+                    SahlUi.sahlAlertDialog(
+                        c = this,
+                        title = getString(R.string.new_album),
+                        customView = input,
+                        positiveLabel = getString(android.R.string.ok),
+                        onPositive = {
+                            val name = input.text.toString().trim()
+                            if (name.isNotEmpty()) executeBatchTransfer(items, name, move)
+                        },
+                        negativeLabel = getString(android.R.string.cancel)
+                    )
+                } else {
+                    executeBatchTransfer(items, choices[idx], move)
+                }
+            }
+        }
     }
 
     private fun executeBatchTransfer(items: List<MediaItem>, targetAlbum: String, move: Boolean) {
@@ -861,7 +1030,7 @@ class MainActivity : ComponentActivity() {
         val dp = resources.displayMetrics.density
         val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
+            setPadding((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
         }
         fun rebuildList() {
             list.removeAllViews()
@@ -874,11 +1043,14 @@ class MainActivity : ComponentActivity() {
                 row.addView(TextView(this).apply {
                     text = "${idx + 1}. ${item.name}"
                     textSize = 13.5f
+                    SahlUi.applyFont(this)
+                    setTextColor(SahlUi.text(this@MainActivity))
                     maxLines = 1
                     layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
                 })
                 row.addView(TextView(this).apply {
                     text = "▲"
+                    setTextColor(SahlUi.emerald(this@MainActivity))
                     setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
                     setOnClickListener {
                         if (idx > 0) {
@@ -889,6 +1061,7 @@ class MainActivity : ComponentActivity() {
                 })
                 row.addView(TextView(this).apply {
                     text = "▼"
+                    setTextColor(SahlUi.emerald(this@MainActivity))
                     setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
                     setOnClickListener {
                         if (idx < pages.lastIndex) {
@@ -906,33 +1079,33 @@ class MainActivity : ComponentActivity() {
             Thread {
                 val uri = PdfAndCollageHelper.exportPhotosToPdf(this, pages, a4)
                 runOnUiThread {
-                    selectedIds.clear()
-                    updateSelectionBar()
-                    recycler.adapter?.notifyDataSetChanged()
+                    clearSelection()
                     if (uri != null) {
-                        AlertDialog.Builder(this)
-                            .setTitle(R.string.export_pdf)
-                            .setMessage(R.string.pdf_exported)
-                            .setPositiveButton(R.string.open_sahl_pdf) { _, _ ->
-                                PdfAndCollageHelper.openPdfInSahlPdf(this, uri)
-                            }
-                            .setNeutralButton(R.string.action_share) { _, _ ->
-                                MediaRepo.shareUri(this, uri, "application/pdf")
-                            }
-                            .setNegativeButton(android.R.string.ok, null)
-                            .show()
+                        SahlUi.sahlAlertDialog(
+                            c = this,
+                            title = getString(R.string.export_pdf),
+                            message = getString(R.string.pdf_exported),
+                            positiveLabel = getString(R.string.open_sahl_pdf),
+                            onPositive = { PdfAndCollageHelper.openPdfInSahlPdf(this, uri) },
+                            neutralLabel = getString(R.string.action_share),
+                            onNeutral = { MediaRepo.shareUri(this, uri, "application/pdf") },
+                            negativeLabel = getString(android.R.string.ok)
+                        )
                     }
                 }
             }.start()
         }
 
-        AlertDialog.Builder(this)
-            .setTitle(R.string.export_pdf)
-            .setView(ScrollView(this).apply { addView(list) })
-            .setPositiveButton(R.string.pdf_a4) { _, _ -> doExport(true) }
-            .setNeutralButton(R.string.pdf_fit) { _, _ -> doExport(false) }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+        SahlUi.sahlAlertDialog(
+            c = this,
+            title = getString(R.string.export_pdf),
+            customView = ScrollView(this).apply { addView(list) },
+            positiveLabel = getString(R.string.pdf_a4),
+            onPositive = { doExport(true) },
+            neutralLabel = getString(R.string.pdf_fit),
+            onNeutral = { doExport(false) },
+            negativeLabel = getString(android.R.string.cancel)
+        )
     }
 
     private fun createCollageSelected() {
@@ -947,22 +1120,20 @@ class MainActivity : ComponentActivity() {
             3 -> listOf(getString(R.string.collage_grid) to CollageLayout.GRID_3)
             else -> listOf(getString(R.string.collage_grid) to CollageLayout.GRID_2X2)
         }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.create_collage)
-            .setItems(options.map { it.first }.toTypedArray()) { _, idx ->
-                val layout = options[idx].second
-                Thread {
-                    val uri = PdfAndCollageHelper.createCollage(this, imgs, layout)
-                    runOnUiThread {
-                        selectedIds.clear()
-                        updateSelectionBar()
-                        reloadMedia()
-                        if (uri != null) {
-                            Toast.makeText(this, R.string.collage_saved, Toast.LENGTH_SHORT).show()
-                        }
+        SahlUi.showBottomSheetPicker(this, getString(R.string.create_collage), options.map { it.first }) { idx ->
+            val layout = options[idx].second
+            Thread {
+                val uri = PdfAndCollageHelper.createCollage(this, imgs, layout)
+                runOnUiThread {
+                    selectedIds.clear()
+                    updateSelectionBar()
+                    reloadMedia()
+                    if (uri != null) {
+                        Toast.makeText(this, R.string.collage_saved, Toast.LENGTH_SHORT).show()
                     }
-                }.start()
-            }.show()
+                }
+            }.start()
+        }
     }
 
     private fun shareSelected() {
@@ -989,8 +1160,8 @@ class MainActivity : ComponentActivity() {
         }
 
         override fun getItemId(position: Int): Long = when (val e = timelineEntries[position]) {
-            is TimelineEntry.Memories -> -99999L
-            is TimelineEntry.Header -> -e.title.hashCode().toLong() - 1L
+            is TimelineEntry.Memories -> Long.MIN_VALUE
+            is TimelineEntry.Header -> -(e.title.hashCode().toLong() and 0x7FFFFFFFL) - 1L
             is TimelineEntry.Item -> e.media.id
         }
 
@@ -1005,16 +1176,16 @@ class MainActivity : ComponentActivity() {
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+            val c = parent.context
             val dp = resources.displayMetrics.density
             if (viewType == TYPE_MEMORIES) {
-                val cardBg = if (dark) Color.parseColor("#182822") else Color.parseColor("#E6F4EE")
-                val textPrimary = if (dark) Color.WHITE else Color.parseColor("#111C18")
-                val card = LinearLayout(parent.context).apply {
+                val card = LinearLayout(c).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     background = GradientDrawable().apply {
-                        setColor(cardBg)
+                        setColor(SahlUi.tonal(c))
                         cornerRadius = 16 * dp
+                        setStroke((1 * dp).toInt().coerceAtLeast(1), SahlUi.line(c))
                     }
                     setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
                     layoutParams = ViewGroup.MarginLayoutParams(-1, -2).apply {
@@ -1022,27 +1193,28 @@ class MainActivity : ComponentActivity() {
                         setMargins(m, m, m, (4 * dp).toInt())
                     }
                 }
-                val img = ImageView(parent.context).apply {
+                val img = ImageView(c).apply {
                     scaleType = ImageView.ScaleType.CENTER_CROP
                     layoutParams = LinearLayout.LayoutParams((56 * dp).toInt(), (56 * dp).toInt())
                 }
-                val colText = LinearLayout(parent.context).apply {
+                val colText = LinearLayout(c).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = (12 * dp).toInt() }
                 }
-                val title = TextView(parent.context).apply {
+                val title = TextView(c).apply {
                     textSize = 15f
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(textPrimary)
+                    SahlUi.applyFont(this, bold = true)
+                    setTextColor(SahlUi.text(c))
                 }
-                val sub = TextView(parent.context).apply {
+                val sub = TextView(c).apply {
                     textSize = 12.5f
-                    setTextColor(Color.parseColor("#0E6B4E"))
+                    SahlUi.applyFont(this, bold = true)
+                    setTextColor(SahlUi.emerald(c))
                 }
-                val close = TextView(parent.context).apply {
+                val close = TextView(c).apply {
                     text = "✕"
                     textSize = 16f
-                    setTextColor(Color.GRAY)
+                    setTextColor(SahlUi.sub(c))
                     setPadding((8 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
                 }
                 colText.addView(title)
@@ -1053,40 +1225,44 @@ class MainActivity : ComponentActivity() {
                 return MemoriesVH(card, img, title, sub, close)
             }
             if (viewType == TYPE_HEADER) {
-                val tv = TextView(parent.context).apply {
+                val tv = TextView(c).apply {
                     textSize = 14f
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(if (dark) Color.LTGRAY else Color.DKGRAY)
+                    SahlUi.applyFont(this, bold = true)
+                    setTextColor(SahlUi.sub(c))
                     setPadding((14 * dp).toInt(), (14 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt())
                 }
                 return HeaderVH(tv)
             }
-            val size = resources.displayMetrics.widthPixels / gridCols
-            val box = FrameLayout(parent.context).apply {
+            val size = tileSizePx
+            val box = FrameLayout(c).apply {
                 layoutParams = ViewGroup.LayoutParams(size, size)
                 setPadding(2, 2, 2, 2)
             }
-            val img = ImageView(parent.context).apply {
+            val img = ImageView(c).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
-                setBackgroundColor(if (dark) Color.parseColor("#1C2023") else Color.parseColor("#E0E3E5"))
+                setBackgroundColor(SahlUi.thumbPlaceholder(c))
             }
-            val badge = TextView(parent.context).apply {
+            val badge = TextView(c).apply {
                 textSize = 11f
-                typeface = Typeface.DEFAULT_BOLD
+                SahlUi.applyFont(this, bold = true)
                 setTextColor(Color.WHITE)
-                setBackgroundColor(Color.argb(170, 0, 0, 0))
+                background = GradientDrawable().apply {
+                    setColor(SahlUi.scrim(c))
+                    cornerRadius = 6 * dp
+                }
                 setPadding((5 * dp).toInt(), (2 * dp).toInt(), (5 * dp).toInt(), (2 * dp).toInt())
                 visibility = View.GONE
             }
-            val check = TextView(parent.context).apply {
+            val check = TextView(c).apply {
                 text = "✓"
                 textSize = 13f
-                typeface = Typeface.DEFAULT_BOLD
+                SahlUi.applyFont(this, bold = true)
                 setTextColor(Color.WHITE)
                 gravity = Gravity.CENTER
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#0E6B4E"))
+                    setColor(SahlUi.emerald(c))
+                    setStroke((1.5f * dp).toInt().coerceAtLeast(1), SahlUi.gold(c))
                 }
                 visibility = View.GONE
             }
@@ -1113,7 +1289,10 @@ class MainActivity : ComponentActivity() {
                     if (holder.img.tag == id && bmp != null) holder.img.post { holder.img.setImageBitmap(bmp) }
                 }
                 holder.card.setOnClickListener {
-                    ViewerActivity.pendingItems = entry.items
+                    val pos = holder.bindingAdapterPosition
+                    if (pos == RecyclerView.NO_POSITION) return@setOnClickListener
+                    val current = timelineEntries.getOrNull(pos) as? TimelineEntry.Memories ?: return@setOnClickListener
+                    ViewerActivity.pendingItems = current.items
                     viewerLauncher.launch(Intent(this@MainActivity, ViewerActivity::class.java).putExtra("index", 0))
                 }
                 holder.close.setOnClickListener {
@@ -1127,6 +1306,12 @@ class MainActivity : ComponentActivity() {
                 return
             }
             if (holder is ItemVH && entry is TimelineEntry.Item) {
+                val lp = holder.box.layoutParams
+                if (lp != null && (lp.width != tileSizePx || lp.height != tileSizePx)) {
+                    lp.width = tileSizePx
+                    lp.height = tileSizePx
+                    holder.box.layoutParams = lp
+                }
                 val item = entry.media
                 holder.img.tag = item.id
                 val cached = MediaRepo.getCachedThumbnail(item.id)
@@ -1155,27 +1340,33 @@ class MainActivity : ComponentActivity() {
                 holder.img.alpha = if (isSel) 0.7f else 1f
 
                 holder.box.setOnClickListener {
+                    val pos = holder.bindingAdapterPosition
+                    if (pos == RecyclerView.NO_POSITION) return@setOnClickListener
+                    val current = (timelineEntries.getOrNull(pos) as? TimelineEntry.Item)?.media ?: return@setOnClickListener
                     if (selectedIds.isNotEmpty()) {
-                        if (isSel) selectedIds.remove(item.id) else selectedIds.add(item.id)
+                        if (selectedIds.contains(current.id)) selectedIds.remove(current.id) else selectedIds.add(current.id)
                         updateSelectionBar()
-                        notifyItemChanged(position)
+                        notifyItemChanged(pos)
                         return@setOnClickListener
                     }
                     if (isPickMode) {
-                        setResult(RESULT_OK, Intent().setData(item.uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                        setResult(RESULT_OK, Intent().setData(current.uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
                         finish()
                         return@setOnClickListener
                     }
-                    val idx = visibleMedia.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                    val idx = visibleMedia.indexOfFirst { it.id == current.id }.coerceAtLeast(0)
                     ViewerActivity.pendingItems = visibleMedia
                     viewerLauncher.launch(Intent(this@MainActivity, ViewerActivity::class.java).putExtra("index", idx))
                 }
 
                 holder.box.setOnLongClickListener {
                     if (isPickMode) return@setOnLongClickListener false
-                    if (isSel) selectedIds.remove(item.id) else selectedIds.add(item.id)
+                    val pos = holder.bindingAdapterPosition
+                    if (pos == RecyclerView.NO_POSITION) return@setOnLongClickListener false
+                    val current = (timelineEntries.getOrNull(pos) as? TimelineEntry.Item)?.media ?: return@setOnLongClickListener false
+                    if (selectedIds.contains(current.id)) selectedIds.remove(current.id) else selectedIds.add(current.id)
                     updateSelectionBar()
-                    notifyItemChanged(position)
+                    notifyItemChanged(pos)
                     true
                 }
             }
@@ -1183,20 +1374,18 @@ class MainActivity : ComponentActivity() {
     }
 
     inner class AlbumAdapter : RecyclerView.Adapter<AlbumAdapter.VH>() {
-        // +2 special cards at top: Favorites and Private Vault
         inner class VH(val card: LinearLayout, val img: ImageView, val title: TextView, val count: TextView) : RecyclerView.ViewHolder(card)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+            val c = parent.context
             val dp = resources.displayMetrics.density
-            val cardBg = if (dark) Color.parseColor("#1C2023") else Color.WHITE
-            val textPrimary = if (dark) Color.WHITE else Color.parseColor("#14171A")
-            val size = resources.displayMetrics.widthPixels / 2 - (24 * dp).toInt()
 
-            val card = LinearLayout(parent.context).apply {
+            val card = LinearLayout(c).apply {
                 orientation = LinearLayout.VERTICAL
                 background = GradientDrawable().apply {
-                    setColor(cardBg)
-                    cornerRadius = 14 * dp
+                    setColor(SahlUi.card(c))
+                    cornerRadius = 16 * dp
+                    setStroke((1 * dp).toInt().coerceAtLeast(1), SahlUi.line(c))
                 }
                 setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt())
                 layoutParams = ViewGroup.MarginLayoutParams(-1, -2).apply {
@@ -1204,21 +1393,22 @@ class MainActivity : ComponentActivity() {
                     setMargins(m, m, m, m)
                 }
             }
-            val img = ImageView(parent.context).apply {
+            val img = ImageView(c).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
-                setBackgroundColor(if (dark) Color.parseColor("#252A2E") else Color.parseColor("#E3E6E8"))
-                layoutParams = LinearLayout.LayoutParams(-1, size)
+                setBackgroundColor(SahlUi.thumbPlaceholder(c))
+                layoutParams = LinearLayout.LayoutParams(-1, albumCoverSizePx)
             }
-            val title = TextView(parent.context).apply {
+            val title = TextView(c).apply {
                 textSize = 14.5f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(textPrimary)
+                SahlUi.applyFont(this, bold = true)
+                setTextColor(SahlUi.text(c))
                 maxLines = 1
                 setPadding((4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt(), 0)
             }
-            val count = TextView(parent.context).apply {
+            val count = TextView(c).apply {
                 textSize = 12f
-                setTextColor(Color.GRAY)
+                SahlUi.applyFont(this)
+                setTextColor(SahlUi.sub(c))
                 setPadding((4 * dp).toInt(), 0, (4 * dp).toInt(), 0)
             }
             card.addView(img)
@@ -1227,111 +1417,80 @@ class MainActivity : ComponentActivity() {
             return VH(card, img, title, count)
         }
 
-        private fun displayedAlbums(): List<Album> {
-            val q = searchQuery.trim()
-            return if (q.isEmpty()) albums else albums.filter { it.name.contains(q, ignoreCase = true) }
-        }
-
-        override fun getItemCount(): Int {
-            val list = displayedAlbums()
-            return if (searchQuery.trim().isEmpty()) list.size + 4 else list.size
-        }
+        override fun getItemCount(): Int = albumCards.size
 
         override fun onBindViewHolder(holder: VH, position: Int) {
-            val qEmpty = searchQuery.trim().isEmpty()
-            if (qEmpty && position == 0) {
-                val images = allItems.filter { !it.isVideo }
-                holder.title.text = "🖼 ${getString(R.string.all_images_album)}"
-                holder.count.text = images.size.toString()
-                val cover = images.firstOrNull()
-                if (cover != null) {
-                    holder.img.tag = cover.id
-                    val cached = MediaRepo.getCachedThumbnail(cover.id)
-                    if (cached != null) {
-                        holder.img.setImageBitmap(cached)
-                    } else {
-                        holder.img.setImageBitmap(null)
-                        MediaRepo.loadThumbnailAsync(this@MainActivity, cover) { id, bmp ->
-                            if (holder.img.tag == id && bmp != null) {
-                                holder.img.post { if (holder.img.tag == id) holder.img.setImageBitmap(bmp) }
-                            }
-                        }
-                    }
+            val lp = holder.img.layoutParams
+            if (lp != null && lp.height != albumCoverSizePx) {
+                lp.height = albumCoverSizePx
+                holder.img.layoutParams = lp
+            }
+            val model = albumCards[position]
+            holder.title.text = when (model.type) {
+                AlbumType.ALL_IMAGES -> "🖼 ${model.displayTitle}"
+                AlbumType.FAVORITES -> "♥ ${model.displayTitle}"
+                AlbumType.VAULT -> model.displayTitle
+                AlbumType.TRASH -> "🗑 ${model.displayTitle}"
+                AlbumType.FOLDER -> if (model.isPinned) "📌 ${model.displayTitle}" else model.displayTitle
+            }
+            holder.count.text = if (model.type == AlbumType.FOLDER && model.isExcluded) {
+                "${model.count} · ${getString(R.string.album_hidden_tag)}"
+            } else {
+                model.count.toString()
+            }
+
+            val cover = model.coverItem
+            if (cover != null) {
+                holder.img.tag = cover.id
+                val cached = MediaRepo.getCachedThumbnail(cover.id)
+                if (cached != null) {
+                    holder.img.setImageBitmap(cached)
                 } else {
                     holder.img.setImageBitmap(null)
-                }
-                holder.card.setOnClickListener {
-                    openAlbum(getString(R.string.all_images_album))
-                }
-                return
-            }
-            if (qEmpty && position == 1) {
-                holder.img.setImageBitmap(null)
-                holder.title.text = "♥ ${getString(R.string.favorites_album)}"
-                holder.count.text = favorites.size.toString()
-                holder.card.setOnClickListener {
-                    openAlbum(getString(R.string.favorites_album))
-                }
-                return
-            }
-            if (qEmpty && position == 2) {
-                holder.img.setImageBitmap(null)
-                holder.title.text = "${getString(R.string.vault_album)}"
-                holder.count.text = MediaRepo.listVaultFiles(this@MainActivity).size.toString()
-                holder.card.setOnClickListener {
-                    startActivity(Intent(this@MainActivity, VaultActivity::class.java))
-                }
-                return
-            }
-            if (qEmpty && position == 3) {
-                holder.img.setImageBitmap(null)
-                holder.title.text = "🗑 ${getString(R.string.trash_title)}"
-                holder.count.text = trashedCount.toString()
-                holder.card.setOnClickListener {
-                    viewerLauncher.launch(Intent(this@MainActivity, TrashActivity::class.java))
-                }
-                return
-            }
-            val list = displayedAlbums()
-            val album = list[if (qEmpty) position - 4 else position]
-            val isPinned = pinnedAlbums.contains(album.name)
-            val isExcluded = excludedAlbums.contains(album.name)
-            holder.title.text = if (isPinned) "📌 ${album.name}" else album.name
-            holder.count.text = if (isExcluded) "${album.count} · ${getString(R.string.album_hidden_tag)}" else album.count.toString()
-            holder.img.tag = album.coverItem.id
-            val cached = MediaRepo.getCachedThumbnail(album.coverItem.id)
-            if (cached != null) {
-                holder.img.setImageBitmap(cached)
-            } else {
-                holder.img.setImageBitmap(null)
-                MediaRepo.loadThumbnailAsync(this@MainActivity, album.coverItem) { id, bmp ->
-                    if (holder.img.tag == id && bmp != null) {
-                        holder.img.post {
-                            if (holder.img.tag == id) holder.img.setImageBitmap(bmp)
+                    MediaRepo.loadThumbnailAsync(this@MainActivity, cover) { id, bmp ->
+                        if (holder.img.tag == id && bmp != null) {
+                            holder.img.post { if (holder.img.tag == id) holder.img.setImageBitmap(bmp) }
                         }
                     }
                 }
+            } else {
+                holder.img.tag = null
+                holder.img.setImageBitmap(null)
             }
+
             holder.card.setOnClickListener {
-                openAlbum(album.name)
+                val pos = holder.bindingAdapterPosition
+                if (pos == RecyclerView.NO_POSITION) return@setOnClickListener
+                val current = albumCards.getOrNull(pos) ?: return@setOnClickListener
+                when (current.type) {
+                    AlbumType.ALL_IMAGES -> openAlbum(AlbumType.ALL_IMAGES, null, current.displayTitle)
+                    AlbumType.FAVORITES -> openAlbum(AlbumType.FAVORITES, null, current.displayTitle)
+                    AlbumType.VAULT -> startActivity(Intent(this@MainActivity, VaultActivity::class.java))
+                    AlbumType.TRASH -> viewerLauncher.launch(Intent(this@MainActivity, TrashActivity::class.java))
+                    AlbumType.FOLDER -> openAlbum(AlbumType.FOLDER, current.bucketName, current.displayTitle)
+                }
             }
+
             holder.card.setOnLongClickListener {
-                val pinLabel = if (isPinned) "Unpin" else "Pin"
-                val hideLabel = if (isExcluded) getString(R.string.album_include) else getString(R.string.album_exclude)
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle(album.name)
-                    .setItems(arrayOf(pinLabel, hideLabel)) { _, which ->
-                        if (which == 0) {
-                            val nowPinned = MediaRepo.togglePinnedAlbum(this@MainActivity, album.name)
-                            if (nowPinned) pinnedAlbums.add(album.name) else pinnedAlbums.remove(album.name)
-                            val msg = if (nowPinned) getString(R.string.album_pinned, album.name) else getString(R.string.album_unpinned, album.name)
-                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
-                        } else {
-                            val nowExcl = MediaRepo.toggleExcludedAlbum(this@MainActivity, album.name)
-                            if (nowExcl) excludedAlbums.add(album.name) else excludedAlbums.remove(album.name)
-                        }
-                        refreshDisplay()
-                    }.show()
+                val pos = holder.bindingAdapterPosition
+                if (pos == RecyclerView.NO_POSITION) return@setOnLongClickListener false
+                val current = albumCards.getOrNull(pos) ?: return@setOnLongClickListener false
+                if (current.type != AlbumType.FOLDER || current.bucketName == null) return@setOnLongClickListener false
+                val albumName = current.bucketName
+                val pinLabel = if (current.isPinned) getString(R.string.album_unpin) else getString(R.string.album_pin)
+                val hideLabel = if (current.isExcluded) getString(R.string.album_include) else getString(R.string.album_exclude)
+                SahlUi.showBottomSheetPicker(this@MainActivity, albumName, listOf(pinLabel, hideLabel)) { which ->
+                    if (which == 0) {
+                        val nowPinned = MediaRepo.togglePinnedAlbum(this@MainActivity, albumName)
+                        if (nowPinned) pinnedAlbums.add(albumName) else pinnedAlbums.remove(albumName)
+                        val msg = if (nowPinned) getString(R.string.album_pinned, albumName) else getString(R.string.album_unpinned, albumName)
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                    } else {
+                        val nowExcl = MediaRepo.toggleExcludedAlbum(this@MainActivity, albumName)
+                        if (nowExcl) excludedAlbums.add(albumName) else excludedAlbums.remove(albumName)
+                    }
+                    refreshDisplay()
+                }
                 true
             }
         }

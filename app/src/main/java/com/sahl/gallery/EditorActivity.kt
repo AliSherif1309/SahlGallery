@@ -2,7 +2,6 @@ package com.sahl.gallery
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -25,14 +24,16 @@ import android.provider.MediaStore
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -296,7 +297,7 @@ class EditorCanvasView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val bmp = if (showOriginal) (originalBitmap ?: bitmap) else bitmap
-        bmp ?: return
+        if (bmp == null || bmp.isRecycled) return
         updateImgRect(bmp)
 
         if (showOriginal) {
@@ -322,9 +323,9 @@ class EditorCanvasView(context: Context) : View(context) {
 
         for (ann in annotations) {
             when (ann) {
-                is EditorStroke -> if (ann.isMosaic) drawMosaicPreview(canvas, bmp, ann, imgRect) else drawPenStroke(canvas, ann, imgRect)
-                is ArrowStroke -> drawArrow(canvas, ann, imgRect)
-                is TextCallout -> drawTextCallout(canvas, ann, imgRect)
+                is EditorStroke -> if (ann.isMosaic) drawMosaicPreview(canvas, bmp, ann, imgRect, mosaicPaint) else drawPenStroke(canvas, ann, imgRect, penPaint)
+                is ArrowStroke -> drawArrow(canvas, ann, imgRect, penPaint, arrowFillPaint)
+                is TextCallout -> drawTextCallout(canvas, ann, imgRect, textPaint, textBgPaint)
             }
         }
 
@@ -360,89 +361,137 @@ class EditorCanvasView(context: Context) : View(context) {
         canvas.drawCircle(r, b, hr, handlePaint)
     }
 
-    private fun drawPenStroke(canvas: Canvas, s: EditorStroke, target: RectF) {
-        if (s.points.isEmpty()) return
-        penPaint.color = s.color
-        penPaint.strokeWidth = (s.radiusNorm * target.width()).coerceAtLeast(4f)
-        if (s.points.size == 1) {
-            val p = s.points[0]
-            canvas.drawPoint(target.left + p.x * target.width(), target.top + p.y * target.height(), penPaint)
-            return
-        }
-        val path = Path()
-        path.moveTo(target.left + s.points[0].x * target.width(), target.top + s.points[0].y * target.height())
-        for (i in 1 until s.points.size) {
-            val p = s.points[i]
-            path.lineTo(target.left + p.x * target.width(), target.top + p.y * target.height())
-        }
-        canvas.drawPath(path, penPaint)
-    }
-
-    private fun drawMosaicPreview(canvas: Canvas, bmp: Bitmap, s: EditorStroke, target: RectF) {
-        val radiusPx = (s.radiusNorm * target.width()).coerceAtLeast(10f)
-        val block = (radiusPx * 0.45f).coerceAtLeast(8f)
-        for (p in s.points) {
-            val cx = target.left + p.x * target.width()
-            val cy = target.top + p.y * target.height()
-            val bx = (p.x * (bmp.width - 1)).toInt().coerceIn(0, bmp.width - 1)
-            val by = (p.y * (bmp.height - 1)).toInt().coerceIn(0, bmp.height - 1)
-            mosaicPaint.color = bmp.getPixel(bx, by)
-            val snapX = ((cx / block).toInt()) * block
-            val snapY = ((cy / block).toInt()) * block
-            canvas.drawRect(snapX - block, snapY - block, snapX + block, snapY + block, mosaicPaint)
+    /**
+     * Deep-copy annotations on the UI thread so off-UI export never races with onDraw() or touch input.
+     */
+    fun snapshotAnnotations(): List<EditorAnnotation> = annotations.map { ann ->
+        when (ann) {
+            is EditorStroke -> EditorStroke(
+                isMosaic = ann.isMosaic,
+                color = ann.color,
+                radiusNorm = ann.radiusNorm,
+                points = ann.points.mapTo(ArrayList(ann.points.size)) { PointF(it.x, it.y) }
+            )
+            is ArrowStroke -> ArrowStroke(
+                startNorm = PointF(ann.startNorm.x, ann.startNorm.y),
+                endNorm = PointF(ann.endNorm.x, ann.endNorm.y),
+                color = ann.color,
+                widthNorm = ann.widthNorm
+            )
+            is TextCallout -> TextCallout(
+                posNorm = PointF(ann.posNorm.x, ann.posNorm.y),
+                text = ann.text,
+                color = ann.color,
+                sizeNorm = ann.sizeNorm
+            )
         }
     }
 
-    private fun drawArrow(canvas: Canvas, a: ArrowStroke, target: RectF) {
-        val x1 = target.left + a.startNorm.x * target.width()
-        val y1 = target.top + a.startNorm.y * target.height()
-        val x2 = target.left + a.endNorm.x * target.width()
-        val y2 = target.top + a.endNorm.y * target.height()
-        val strokeW = (a.widthNorm * target.width()).coerceAtLeast(5f)
-        penPaint.color = a.color
-        penPaint.strokeWidth = strokeW
-        canvas.drawLine(x1, y1, x2, y2, penPaint)
-
-        val headLen = (strokeW * 3.8f).coerceAtLeast(22f)
-        val angle = atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
-        val spread = Math.toRadians(28.0)
-        val p1x = (x2 - headLen * cos(angle - spread)).toFloat()
-        val p1y = (y2 - headLen * sin(angle - spread)).toFloat()
-        val p2x = (x2 - headLen * cos(angle + spread)).toFloat()
-        val p2y = (y2 - headLen * sin(angle + spread)).toFloat()
-        val path = Path().apply {
-            moveTo(x2, y2)
-            lineTo(p1x, p1y)
-            lineTo(p2x, p2y)
-            close()
+    companion object {
+        private fun drawPenStroke(canvas: Canvas, s: EditorStroke, target: RectF, penPaint: Paint) {
+            if (s.points.isEmpty()) return
+            penPaint.color = s.color
+            penPaint.strokeWidth = (s.radiusNorm * target.width()).coerceAtLeast(4f)
+            if (s.points.size == 1) {
+                val p = s.points[0]
+                canvas.drawPoint(target.left + p.x * target.width(), target.top + p.y * target.height(), penPaint)
+                return
+            }
+            val path = Path()
+            path.moveTo(target.left + s.points[0].x * target.width(), target.top + s.points[0].y * target.height())
+            for (i in 1 until s.points.size) {
+                val p = s.points[i]
+                path.lineTo(target.left + p.x * target.width(), target.top + p.y * target.height())
+            }
+            canvas.drawPath(path, penPaint)
         }
-        arrowFillPaint.color = a.color
-        canvas.drawPath(path, arrowFillPaint)
-    }
 
-    private fun drawTextCallout(canvas: Canvas, tc: TextCallout, target: RectF) {
-        val cx = target.left + tc.posNorm.x * target.width()
-        val cy = target.top + tc.posNorm.y * target.height()
-        val ts = (tc.sizeNorm * target.width()).coerceAtLeast(22f)
-        textPaint.textSize = ts
-        textPaint.color = tc.color
-        val tw = textPaint.measureText(tc.text)
-        val fm = textPaint.fontMetrics
-        val padX = ts * 0.45f
-        val padY = ts * 0.25f
-        val bgRect = RectF(cx - tw / 2f - padX, cy + fm.ascent - padY, cx + tw / 2f + padX, cy + fm.descent + padY)
-        canvas.drawRoundRect(bgRect, ts * 0.35f, ts * 0.35f, textBgPaint)
-        canvas.drawText(tc.text, cx, cy, textPaint)
-    }
+        private fun drawMosaicPreview(canvas: Canvas, bmp: Bitmap, s: EditorStroke, target: RectF, mosaicPaint: Paint) {
+            val radiusPx = (s.radiusNorm * target.width()).coerceAtLeast(10f)
+            val block = (radiusPx * 0.45f).coerceAtLeast(8f)
+            for (p in s.points) {
+                val cx = target.left + p.x * target.width()
+                val cy = target.top + p.y * target.height()
+                val bx = (p.x * (bmp.width - 1)).toInt().coerceIn(0, bmp.width - 1)
+                val by = (p.y * (bmp.height - 1)).toInt().coerceIn(0, bmp.height - 1)
+                mosaicPaint.color = bmp.getPixel(bx, by)
+                val snapX = ((cx / block).toInt()) * block
+                val snapY = ((cy / block).toInt()) * block
+                canvas.drawRect(snapX - block, snapY - block, snapX + block, snapY + block, mosaicPaint)
+            }
+        }
 
-    fun renderAnnotationsToBitmap(outBmp: Bitmap) {
-        val canvas = Canvas(outBmp)
-        val target = RectF(0f, 0f, outBmp.width.toFloat(), outBmp.height.toFloat())
-        for (ann in annotations) {
-            when (ann) {
-                is EditorStroke -> if (ann.isMosaic) drawMosaicPreview(canvas, outBmp, ann, target) else drawPenStroke(canvas, ann, target)
-                is ArrowStroke -> drawArrow(canvas, ann, target)
-                is TextCallout -> drawTextCallout(canvas, ann, target)
+        private fun drawArrow(canvas: Canvas, a: ArrowStroke, target: RectF, penPaint: Paint, arrowFillPaint: Paint) {
+            val x1 = target.left + a.startNorm.x * target.width()
+            val y1 = target.top + a.startNorm.y * target.height()
+            val x2 = target.left + a.endNorm.x * target.width()
+            val y2 = target.top + a.endNorm.y * target.height()
+            val strokeW = (a.widthNorm * target.width()).coerceAtLeast(5f)
+            penPaint.color = a.color
+            penPaint.strokeWidth = strokeW
+            canvas.drawLine(x1, y1, x2, y2, penPaint)
+
+            val headLen = (strokeW * 3.8f).coerceAtLeast(22f)
+            val angle = atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
+            val spread = Math.toRadians(28.0)
+            val p1x = (x2 - headLen * cos(angle - spread)).toFloat()
+            val p1y = (y2 - headLen * sin(angle - spread)).toFloat()
+            val p2x = (x2 - headLen * cos(angle + spread)).toFloat()
+            val p2y = (y2 - headLen * sin(angle + spread)).toFloat()
+            val path = Path().apply {
+                moveTo(x2, y2)
+                lineTo(p1x, p1y)
+                lineTo(p2x, p2y)
+                close()
+            }
+            arrowFillPaint.color = a.color
+            canvas.drawPath(path, arrowFillPaint)
+        }
+
+        private fun drawTextCallout(canvas: Canvas, tc: TextCallout, target: RectF, textPaint: Paint, textBgPaint: Paint) {
+            val cx = target.left + tc.posNorm.x * target.width()
+            val cy = target.top + tc.posNorm.y * target.height()
+            val ts = (tc.sizeNorm * target.width()).coerceAtLeast(22f)
+            textPaint.textSize = ts
+            textPaint.color = tc.color
+            val tw = textPaint.measureText(tc.text)
+            val fm = textPaint.fontMetrics
+            val padX = ts * 0.45f
+            val padY = ts * 0.25f
+            val bgRect = RectF(cx - tw / 2f - padX, cy + fm.ascent - padY, cx + tw / 2f + padX, cy + fm.descent + padY)
+            canvas.drawRoundRect(bgRect, ts * 0.35f, ts * 0.35f, textBgPaint)
+            canvas.drawText(tc.text, cx, cy, textPaint)
+        }
+
+        fun renderAnnotationsSnapshot(outBmp: Bitmap, snapshot: List<EditorAnnotation>, boldTypeface: Typeface = Typeface.DEFAULT_BOLD) {
+            if (snapshot.isEmpty()) return
+            val canvas = Canvas(outBmp)
+            val target = RectF(0f, 0f, outBmp.width.toFloat(), outBmp.height.toFloat())
+            val localPenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            val localMosaicPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+            val localArrowFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+            val localTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = boldTypeface
+                textAlign = Paint.Align.CENTER
+            }
+            val localTextBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xAA000000.toInt()
+                style = Paint.Style.FILL
+            }
+            for (ann in snapshot) {
+                when (ann) {
+                    is EditorStroke -> if (ann.isMosaic) {
+                        drawMosaicPreview(canvas, outBmp, ann, target, localMosaicPaint)
+                    } else {
+                        drawPenStroke(canvas, ann, target, localPenPaint)
+                    }
+                    is ArrowStroke -> drawArrow(canvas, ann, target, localPenPaint, localArrowFillPaint)
+                    is TextCallout -> drawTextCallout(canvas, ann, target, localTextPaint, localTextBgPaint)
+                }
             }
         }
     }
@@ -601,6 +650,11 @@ class EditorActivity : Activity() {
     private var workingBitmap: Bitmap? = null
     private lateinit var canvasView: EditorCanvasView
     private lateinit var originalBadge: TextView
+    private lateinit var busyOverlay: FrameLayout
+
+    private val editorExecutor = Executors.newSingleThreadExecutor()
+    private val destroyed = AtomicBoolean(false)
+    private var isBusy = false
 
     private var brightness = 0f
     private var contrast = 1f
@@ -623,8 +677,8 @@ class EditorActivity : Activity() {
 
     private val penColors = listOf(
         Color.parseColor("#E53935"),
-        Color.parseColor("#0E6B4E"),
-        Color.parseColor("#FDD835"),
+        Color.parseColor("#0B5D4B"),
+        Color.parseColor("#D4AF37"),
         Color.WHITE
     )
     private var penColorIdx = 0
@@ -633,6 +687,7 @@ class EditorActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
+        SahlUi.applyEdgeToEdge(this, darkBars = true)
         sourceUri = intent.data
         if (sourceUri == null) {
             finish()
@@ -640,8 +695,11 @@ class EditorActivity : Activity() {
         }
 
         val dp = resources.displayMetrics.density
-        val accent = Color.parseColor("#0E6B4E")
+        val accent = SahlUi.emerald(this)
 
+        val outerRoot = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
@@ -652,29 +710,30 @@ class EditorActivity : Activity() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding((14 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (10 * dp).toInt())
+            setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), (10 * dp).toInt())
         }
         topBar.addView(TextView(this).apply {
             text = "✕"
             textSize = 20f
             setTextColor(Color.WHITE)
             setPadding((8 * dp).toInt(), (4 * dp).toInt(), (16 * dp).toInt(), (4 * dp).toInt())
-            setOnClickListener { finish() }
+            setOnClickListener { if (!isBusy) finish() }
         })
         topBar.addView(TextView(this).apply {
             text = getString(R.string.editor_title)
             textSize = 18f
-            typeface = Typeface.DEFAULT_BOLD
+            SahlUi.applyFont(this, bold = true)
             setTextColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         })
         val btnCompare = TextView(this).apply {
             text = "👁 ${getString(R.string.editor_compare)}"
             textSize = 12.5f
-            typeface = Typeface.DEFAULT_BOLD
+            SahlUi.applyFont(this, bold = true)
             setTextColor(Color.WHITE)
             setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
             setOnTouchListener { _, event ->
+                if (isBusy) return@setOnTouchListener false
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         canvasView.showOriginal = true
@@ -691,11 +750,8 @@ class EditorActivity : Activity() {
             }
         }
         topBar.addView(btnCompare)
-        topBar.addView(Button(this).apply {
-            text = getString(R.string.editor_save)
-            setBackgroundColor(accent)
-            setTextColor(Color.WHITE)
-            setOnClickListener { saveEditedCopy() }
+        topBar.addView(SahlUi.pillButton(this, getString(R.string.editor_save), filled = true, compact = true) {
+            saveEditedCopy()
         })
         root.addView(topBar)
 
@@ -705,17 +761,18 @@ class EditorActivity : Activity() {
             onCompareChanged = { showing ->
                 originalBadge.visibility = if (showing) View.VISIBLE else View.GONE
             }
-            onRequestTextCallout = { pos -> promptTextCallout(pos) }
+            onRequestTextCallout = { pos -> if (!isBusy) promptTextCallout(pos) }
         }
         originalBadge = TextView(this).apply {
             visibility = View.GONE
             text = getString(R.string.editor_original_badge)
             textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
+            SahlUi.applyFont(this, bold = true)
             setTextColor(Color.WHITE)
             background = GradientDrawable().apply {
-                setColor(0xCC0E6B4E.toInt())
-                cornerRadius = 12 * dp
+                setColor(accent)
+                alpha = 215
+                cornerRadius = 14 * dp
             }
             setPadding((12 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
         }
@@ -734,14 +791,14 @@ class EditorActivity : Activity() {
         fun toolBtn(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
             text = label
             textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
+            SahlUi.applyFont(this, bold = true)
             setTextColor(Color.WHITE)
             setPadding((9 * dp).toInt(), (8 * dp).toInt(), (9 * dp).toInt(), (8 * dp).toInt())
-            setOnClickListener { onClick() }
+            setOnClickListener { if (!isBusy) onClick() }
         }
         toolsRow.addView(toolBtn("✨ ${getString(R.string.editor_auto)}") { applyAutoEnhance() })
-        toolsRow.addView(toolBtn("↻") { transformBitmap(90f, false) })
-        toolsRow.addView(toolBtn("⇄") { transformBitmap(0f, true) })
+        toolsRow.addView(toolBtn("↻") { confirmIfAnnotations { transformBitmap(90f, false) } })
+        toolsRow.addView(toolBtn("⇄") { confirmIfAnnotations { transformBitmap(0f, true) } })
         btnCrop = toolBtn("✂ ${getString(R.string.editor_crop)}") { toggleCropMode() }
         btnBlur = toolBtn("▦ ${getString(R.string.editor_blur)}") {
             exitCropIfNeeded()
@@ -793,7 +850,7 @@ class EditorActivity : Activity() {
         cropPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#14171A"))
+            setBackgroundColor(Color.parseColor("#121A17"))
             setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (14 * dp).toInt())
         }
         val aspectRow = LinearLayout(this).apply {
@@ -811,10 +868,10 @@ class EditorActivity : Activity() {
             aspectRow.addView(TextView(this).apply {
                 text = lbl
                 textSize = 12f
-                typeface = Typeface.DEFAULT_BOLD
+                SahlUi.applyFont(this, bold = true)
                 setTextColor(Color.WHITE)
                 setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
-                setOnClickListener { canvasView.resetCropRect(ratio) }
+                setOnClickListener { if (!isBusy) canvasView.resetCropRect(ratio) }
             })
         }
         cropPanel.addView(aspectRow)
@@ -827,6 +884,7 @@ class EditorActivity : Activity() {
         straightenLabel = TextView(this).apply {
             text = "${getString(R.string.editor_straighten)} 0°"
             textSize = 12f
+            SahlUi.applyFont(this)
             setTextColor(Color.LTGRAY)
             layoutParams = LinearLayout.LayoutParams((104 * dp).toInt(), -2)
         }
@@ -852,19 +910,17 @@ class EditorActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
         }
-        cropActions.addView(Button(this).apply {
-            text = getString(R.string.editor_reset)
-            setOnClickListener {
+        cropActions.addView(SahlUi.pillButton(this, getString(R.string.editor_reset), filled = false, compact = true) {
+            if (!isBusy) {
                 seekStraighten.progress = 45
                 canvasView.straightenDeg = 0f
                 canvasView.resetCropRect(null)
             }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = (8 * dp).toInt() }
         })
-        cropActions.addView(Button(this).apply {
-            text = getString(R.string.editor_apply)
-            setBackgroundColor(accent)
-            setTextColor(Color.WHITE)
-            setOnClickListener { applyInteractiveCrop() }
+        cropActions.addView(SahlUi.pillButton(this, getString(R.string.editor_apply), filled = true, compact = true) {
+            confirmIfAnnotations { applyInteractiveCrop() }
         })
         cropPanel.addView(cropActions)
         root.addView(cropPanel)
@@ -872,7 +928,7 @@ class EditorActivity : Activity() {
         // Color Sliders Panel
         slidersPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#14171A"))
+            setBackgroundColor(Color.parseColor("#121A17"))
             setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt())
         }
 
@@ -885,6 +941,7 @@ class EditorActivity : Activity() {
             row.addView(TextView(this).apply {
                 text = label
                 textSize = 12f
+                SahlUi.applyFont(this)
                 setTextColor(Color.LTGRAY)
                 layoutParams = LinearLayout.LayoutParams((82 * dp).toInt(), -2)
             })
@@ -912,8 +969,70 @@ class EditorActivity : Activity() {
         seekWarmth = sliderRow(getString(R.string.editor_warmth), 100, 50) { p -> warmth = (p - 50) / 160f }
         root.addView(slidersPanel)
 
-        setContentView(root)
+        outerRoot.addView(root, FrameLayout.LayoutParams(-1, -1))
+
+        // Busy overlay (blocks concurrent edits/exit during crop, transform, or save)
+        busyOverlay = FrameLayout(this).apply {
+            setBackgroundColor(0x99000000.toInt())
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            val pill = LinearLayout(this@EditorActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#18221F"))
+                    cornerRadius = 18 * dp
+                    setStroke((1 * dp).toInt().coerceAtLeast(1), SahlUi.gold(this@EditorActivity))
+                }
+                setPadding((18 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (12 * dp).toInt())
+                addView(ProgressBar(this@EditorActivity).apply {
+                    isIndeterminate = true
+                    layoutParams = LinearLayout.LayoutParams((24 * dp).toInt(), (24 * dp).toInt()).apply {
+                        marginEnd = (12 * dp).toInt()
+                    }
+                })
+                addView(TextView(this@EditorActivity).apply {
+                    text = getString(R.string.editor_processing)
+                    textSize = 14f
+                    SahlUi.applyFont(this, bold = true)
+                    setTextColor(Color.WHITE)
+                })
+            }
+            addView(pill, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        }
+        outerRoot.addView(busyOverlay, FrameLayout.LayoutParams(-1, -1))
+
+        setContentView(outerRoot)
         loadBitmap()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (isBusy) return
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
+    private fun setBusy(busy: Boolean) {
+        isBusy = busy
+        busyOverlay.visibility = if (busy) View.VISIBLE else View.GONE
+    }
+
+    private fun confirmIfAnnotations(action: () -> Unit) {
+        if (isBusy) return
+        if (canvasView.annotations.isEmpty()) {
+            action()
+            return
+        }
+        SahlUi.sahlAlertDialog(
+            c = this,
+            title = getString(R.string.editor_discard_annotations_title),
+            message = getString(R.string.editor_discard_annotations_msg),
+            positiveLabel = getString(R.string.editor_continue),
+            onPositive = { action() },
+            negativeLabel = getString(android.R.string.cancel)
+        )
     }
 
     private fun toggleCropMode() {
@@ -940,52 +1059,94 @@ class EditorActivity : Activity() {
     }
 
     private fun applyInteractiveCrop() {
+        if (isBusy || editorExecutor.isShutdown) return
         val bmp = workingBitmap ?: return
+        if (bmp.isRecycled) return
+        val inputCopy = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return
         val deg = canvasView.straightenDeg
-        val straightened = if (abs(deg) > 0.05f) {
-            val out = Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888)
-            val c = Canvas(out)
-            val s = PhotoEditorMath.computeStraightenScale(bmp.width, bmp.height, deg)
-            val cx = bmp.width / 2f
-            val cy = bmp.height / 2f
-            c.rotate(deg, cx, cy)
-            c.scale(s, s, cx, cy)
-            c.drawBitmap(bmp, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-            if (out !== bmp) bmp.recycle()
-            out
-        } else {
-            bmp
+        val cropRect = RectF(canvasView.cropRectNorm)
+        setBusy(true)
+
+        editorExecutor.execute {
+            var straightened: Bitmap? = null
+            var cropped: Bitmap? = null
+            try {
+                straightened = if (abs(deg) > 0.05f) {
+                    val out = Bitmap.createBitmap(inputCopy.width, inputCopy.height, Bitmap.Config.ARGB_8888)
+                    val c = Canvas(out)
+                    val s = PhotoEditorMath.computeStraightenScale(inputCopy.width, inputCopy.height, deg)
+                    val cx = inputCopy.width / 2f
+                    val cy = inputCopy.height / 2f
+                    c.rotate(deg, cx, cy)
+                    c.scale(s, s, cx, cy)
+                    c.drawBitmap(inputCopy, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                    out
+                } else {
+                    inputCopy
+                }
+                val st = straightened
+                val left = (cropRect.left * st.width).toInt().coerceIn(0, (st.width - 2).coerceAtLeast(0))
+                val top = (cropRect.top * st.height).toInt().coerceIn(0, (st.height - 2).coerceAtLeast(0))
+                val right = (cropRect.right * st.width).toInt().coerceIn(left + 1, st.width)
+                val bottom = (cropRect.bottom * st.height).toInt().coerceIn(top + 1, st.height)
+                cropped = Bitmap.createBitmap(st, left, top, right - left, bottom - top)
+            } catch (_: Throwable) {
+                cropped?.recycle()
+                cropped = null
+            } finally {
+                if (straightened != null && straightened !== inputCopy && straightened !== cropped) {
+                    straightened.recycle()
+                }
+                if (inputCopy !== cropped) {
+                    inputCopy.recycle()
+                }
+            }
+
+            val resultBmp = cropped
+            runOnUiThread {
+                if (destroyed.get() || isFinishing || isDestroyed) {
+                    resultBmp?.recycle()
+                    return@runOnUiThread
+                }
+                if (resultBmp != null) {
+                    val old = workingBitmap
+                    workingBitmap = resultBmp
+                    canvasView.clearAnnotations()
+                    canvasView.straightenDeg = 0f
+                    seekStraighten.progress = 45
+                    canvasView.bitmap = resultBmp
+                    if (old != null && old !== resultBmp && old !== originalBitmap) {
+                        old.recycle()
+                    }
+                    toggleCropMode()
+                }
+                setBusy(false)
+            }
         }
-        val r = canvasView.cropRectNorm
-        val left = (r.left * straightened.width).toInt().coerceIn(0, straightened.width - 2)
-        val top = (r.top * straightened.height).toInt().coerceIn(0, straightened.height - 2)
-        val right = (r.right * straightened.width).toInt().coerceIn(left + 1, straightened.width)
-        val bottom = (r.bottom * straightened.height).toInt().coerceIn(top + 1, straightened.height)
-        val cropped = Bitmap.createBitmap(straightened, left, top, right - left, bottom - top)
-        if (cropped !== straightened) straightened.recycle()
-        workingBitmap = cropped
-        canvasView.clearAnnotations()
-        canvasView.straightenDeg = 0f
-        seekStraighten.progress = 45
-        canvasView.bitmap = cropped
-        toggleCropMode()
     }
 
     private fun promptTextCallout(posNorm: PointF) {
-        val input = EditText(this).apply { hint = getString(R.string.editor_text_hint) }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.editor_text)
-            .setView(input)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
+        val input = EditText(this).apply {
+            hint = getString(R.string.editor_text_hint)
+            setTextColor(SahlUi.text(this@EditorActivity))
+            setHintTextColor(SahlUi.sub(this@EditorActivity))
+            SahlUi.applyFont(this)
+        }
+        SahlUi.sahlAlertDialog(
+            c = this,
+            title = getString(R.string.editor_text),
+            customView = input,
+            positiveLabel = getString(android.R.string.ok),
+            onPositive = {
                 val txt = input.text.toString().trim()
                 if (txt.isNotEmpty()) canvasView.addTextCallout(posNorm, txt)
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            },
+            negativeLabel = getString(android.R.string.cancel)
+        )
     }
 
     private fun refreshBrushButtons() {
-        val accent = Color.parseColor("#0E6B4E")
+        val accent = SahlUi.gold(this)
         btnCrop.setTextColor(if (canvasView.isCropMode) accent else Color.WHITE)
         btnBlur.setTextColor(if (canvasView.brushMode == BrushMode.MOSAIC) accent else Color.WHITE)
         btnDraw.setTextColor(if (canvasView.brushMode == BrushMode.PEN) canvasView.penColor else Color.WHITE)
@@ -995,9 +1156,16 @@ class EditorActivity : Activity() {
 
     private fun loadBitmap() {
         val uri = sourceUri ?: return
-        Thread {
+        if (editorExecutor.isShutdown) return
+        setBusy(true)
+        editorExecutor.execute {
             val bmp = MediaRepo.decodeSampledBitmap(this, uri, maxPixels = 12_000_000L)
             runOnUiThread {
+                if (destroyed.get() || isFinishing || isDestroyed) {
+                    bmp?.recycle()
+                    return@runOnUiThread
+                }
+                setBusy(false)
                 if (bmp == null) {
                     finish()
                 } else {
@@ -1007,7 +1175,7 @@ class EditorActivity : Activity() {
                     canvasView.bitmap = bmp
                 }
             }
-        }.start()
+        }
     }
 
     private fun applyAutoEnhance() {
@@ -1023,16 +1191,45 @@ class EditorActivity : Activity() {
     }
 
     private fun transformBitmap(rotateDeg: Float, flipH: Boolean) {
+        if (isBusy || editorExecutor.isShutdown) return
         exitCropIfNeeded()
         val bmp = workingBitmap ?: return
-        val m = Matrix()
-        if (rotateDeg != 0f) m.postRotate(rotateDeg)
-        if (flipH) m.postScale(-1f, 1f)
-        val next = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-        if (next !== bmp) bmp.recycle()
-        workingBitmap = next
-        canvasView.clearAnnotations()
-        canvasView.bitmap = next
+        if (bmp.isRecycled) return
+        val inputCopy = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return
+        setBusy(true)
+
+        editorExecutor.execute {
+            var next: Bitmap? = null
+            try {
+                val m = Matrix()
+                if (rotateDeg != 0f) m.postRotate(rotateDeg)
+                if (flipH) m.postScale(-1f, 1f)
+                next = Bitmap.createBitmap(inputCopy, 0, 0, inputCopy.width, inputCopy.height, m, true)
+            } catch (_: Throwable) {
+                next?.recycle()
+                next = null
+            } finally {
+                if (inputCopy !== next) inputCopy.recycle()
+            }
+
+            val resultBmp = next
+            runOnUiThread {
+                if (destroyed.get() || isFinishing || isDestroyed) {
+                    resultBmp?.recycle()
+                    return@runOnUiThread
+                }
+                if (resultBmp != null) {
+                    val old = workingBitmap
+                    workingBitmap = resultBmp
+                    canvasView.clearAnnotations()
+                    canvasView.bitmap = resultBmp
+                    if (old != null && old !== resultBmp && old !== originalBitmap) {
+                        old.recycle()
+                    }
+                }
+                setBusy(false)
+            }
+        }
     }
 
     private fun updateFilterPreview() {
@@ -1041,47 +1238,89 @@ class EditorActivity : Activity() {
     }
 
     private fun saveEditedCopy() {
+        if (isBusy || editorExecutor.isShutdown) return
         val src = workingBitmap ?: return
+        if (src.isRecycled) return
+        // Take an immutable snapshot copy on the UI thread so onDestroy() can never recycle the bitmap being encoded.
+        val srcCopy = src.copy(Bitmap.Config.ARGB_8888, false) ?: return
+        val annSnapshot = canvasView.snapshotAnnotations()
         val cm = PhotoEditorMath.buildColorMatrix(brightness, contrast, saturation, warmth)
-        Thread {
-            val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(out)
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { colorFilter = ColorMatrixColorFilter(cm) }
-            canvas.drawBitmap(src, 0f, 0f, paint)
-            canvasView.renderAnnotationsToBitmap(out)
+        val boldFont = SahlUi.loadFont(this, bold = true)
+        setBusy(true)
 
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_${System.currentTimeMillis()}_edited")
-                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/SahlGallery")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                }
-            }
+        editorExecutor.execute {
+            var out: Bitmap? = null
+            var destUri: Uri? = null
+            var savedOk = false
             val cr = contentResolver
-            val destUri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            if (destUri != null) {
-                cr.openOutputStream(destUri)?.use { out.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    cr.update(destUri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+            try {
+                out = Bitmap.createBitmap(srcCopy.width, srcCopy.height, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(out)
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    colorFilter = ColorMatrixColorFilter(cm)
                 }
-            }
-            out.recycle()
-            runOnUiThread {
+                canvas.drawBitmap(srcCopy, 0f, 0f, paint)
+                EditorCanvasView.renderAnnotationsSnapshot(out, annSnapshot, boldFont)
+
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_${System.currentTimeMillis()}_edited")
+                    put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/SahlGallery")
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                }
+                destUri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                 if (destUri != null) {
+                    val compressed = cr.openOutputStream(destUri)?.use { stream ->
+                        out.compress(Bitmap.CompressFormat.JPEG, 95, stream)
+                    } == true
+                    if (compressed) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            cr.update(destUri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                        }
+                        savedOk = true
+                    } else {
+                        try { cr.delete(destUri, null, null) } catch (_: Exception) {}
+                        destUri = null
+                    }
+                }
+            } catch (_: Throwable) {
+                if (destUri != null && !savedOk) {
+                    try { cr.delete(destUri, null, null) } catch (_: Exception) {}
+                }
+                destUri = null
+            } finally {
+                out?.recycle()
+                srcCopy.recycle()
+            }
+
+            val finalUri = if (savedOk) destUri else null
+            runOnUiThread {
+                if (destroyed.get() || isFinishing || isDestroyed) return@runOnUiThread
+                setBusy(false)
+                if (finalUri != null) {
                     Toast.makeText(this, R.string.editor_saved, Toast.LENGTH_SHORT).show()
-                    setResult(RESULT_OK, Intent().setData(destUri))
+                    setResult(RESULT_OK, Intent().setData(finalUri))
                     finish()
+                } else {
+                    Toast.makeText(this, R.string.editor_save_failed, Toast.LENGTH_SHORT).show()
                 }
             }
-        }.start()
+        }
     }
 
     override fun onDestroy() {
+        destroyed.set(true)
+        if (::canvasView.isInitialized) {
+            canvasView.bitmap = null
+            canvasView.originalBitmap = null
+        }
         workingBitmap?.recycle()
         workingBitmap = null
         originalBitmap?.recycle()
         originalBitmap = null
+        editorExecutor.shutdown()
         super.onDestroy()
     }
 }

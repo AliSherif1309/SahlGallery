@@ -120,4 +120,25 @@
     <string name="cleanup_blurry">Blurry &amp; Dark Shots</string>
     <string name="cleanup_keep_sharpest">Keep · Sharpest</string>
     <string name="cleanup_scanning_progress">Scanning %1$d / %2$d…</string>
+    <string name="cleanup_duplicate_num">Duplicate #%1$d</string>
+    <string name="album_pin">Pin</string>
+    <string name="album_unpin">Unpin</string>
+    <string name="back_cd">Back</string>
+    <string name="crash_report_title">Sahl crash report</string>
+    <string name="crash_copy_report">Copy report</string>
+    <string name="crash_copied">Copied</string>
+    <string name="crash_no_report">No report</string>
+    <string name="partial_access_banner">Showing selected photos only</string>
+    <string name="partial_access_manage">Manage</string>
+    <string name="editor_discard_annotations_title">Clear annotations?</string>
+    <string name="editor_discard_annotations_msg">Applying this crop or transform will clear your current annotations.</string>
+    <string name="editor_continue">Continue</string>
+    <string name="editor_processing">Processing…</string>
+    <string name="editor_save_failed">Could not save edited copy</string>
+    <string name="settings_section_display">Display</string>
+    <string name="settings_section_privacy">Privacy</string>
+    <string name="settings_section_updates">Updates</string>
+    <string name="settings_sahl_union">Sahl Union</string>
+    <string name="sahl_union_downloading">Downloading Sahl %1$s…</string>
+    <string name="action_pdf">PDF</string>
 </resources>
