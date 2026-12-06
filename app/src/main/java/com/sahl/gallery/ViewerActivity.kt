@@ -202,7 +202,7 @@ class ViewerActivity : ComponentActivity() {
     private fun viewerRoundedRipple(radiusDp: Float = 12f): Drawable {
         val mask = GradientDrawable().apply {
             setColor(Color.WHITE)
-            cornerRadius = SahlUi.dpf(this, radiusDp)
+            cornerRadius = SahlUi.dpf(this@ViewerActivity, radiusDp)
         }
         return RippleDrawable(ColorStateList.valueOf(BAR_RIPPLE_COLOR), null, mask)
     }
