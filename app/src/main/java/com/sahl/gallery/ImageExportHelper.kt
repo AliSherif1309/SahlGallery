@@ -25,15 +25,43 @@ data class ExportResult(
 )
 
 object ImageExportHelper {
+    private const val MAX_SHARED_CACHE_FILES = 10
+    private const val MAX_SHARED_CACHE_AGE_MS = 24L * 60L * 60L * 1000L
+
+    private fun pruneSharedCache(dir: File, nowMs: Long = System.currentTimeMillis()) {
+        val files = dir.listFiles()?.filter { it.isFile } ?: return
+        val cutoff = nowMs - MAX_SHARED_CACHE_AGE_MS
+        val kept = ArrayList<File>(files.size)
+        for (f in files) {
+            if (f.lastModified() < cutoff) {
+                try { f.delete() } catch (_: Exception) { }
+            } else {
+                kept.add(f)
+            }
+        }
+        if (kept.size > MAX_SHARED_CACHE_FILES) {
+            kept.sortByDescending { it.lastModified() }
+            for (i in MAX_SHARED_CACHE_FILES until kept.size) {
+                try { kept[i].delete() } catch (_: Exception) { }
+            }
+        }
+    }
 
     fun stripMetadataToCache(context: Context, item: MediaItem): Uri? {
         val bmp = MediaRepo.decodeSampledBitmap(context, item.uri, maxPixels = 16_000_000L) ?: return null
         return try {
             val dir = File(context.cacheDir, "shared").apply { mkdirs() }
             val outFile = File(dir, "clean_${System.currentTimeMillis()}.jpg")
-            outFile.outputStream().use { os ->
-                bmp.compress(Bitmap.CompressFormat.JPEG, 95, os)
+            val ok = outFile.outputStream().use { os ->
+                val compressed = bmp.compress(Bitmap.CompressFormat.JPEG, 95, os)
+                os.flush()
+                compressed
             }
+            if (!ok) {
+                try { outFile.delete() } catch (_: Exception) { }
+                return null
+            }
+            pruneSharedCache(dir)
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
         } catch (_: Exception) {
             null
@@ -99,15 +127,26 @@ object ImageExportHelper {
                 }
                 val cr = context.contentResolver
                 val dest = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-                cr.openOutputStream(dest)?.use { it.write(bytes) }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    cr.update(dest, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                try {
+                    val out = cr.openOutputStream(dest) ?: throw java.io.IOException("Cannot open output stream")
+                    out.use {
+                        it.write(bytes)
+                        it.flush()
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val updated = cr.update(dest, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                        if (updated <= 0) throw java.io.IOException("Failed to clear IS_PENDING")
+                    }
+                    dest
+                } catch (e: Exception) {
+                    try { cr.delete(dest, null, null) } catch (_: Exception) { }
+                    throw e
                 }
-                dest
             } else {
                 val dir = File(context.cacheDir, "shared").apply { mkdirs() }
                 val outFile = File(dir, "compressed_${System.currentTimeMillis()}.jpg")
                 outFile.writeBytes(bytes)
+                pruneSharedCache(dir)
                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
             }
             return ExportResult(uri, bytes.size.toLong(), outW, outH)

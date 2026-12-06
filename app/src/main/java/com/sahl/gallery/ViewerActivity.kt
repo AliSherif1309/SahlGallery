@@ -10,6 +10,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -37,6 +38,13 @@ import java.util.concurrent.Executors
 
 class ViewerActivity : ComponentActivity() {
     companion object {
+        const val EXTRA_CAMERA_ROLL = "com.sahl.extra.CAMERA_ROLL"
+        const val EXTRA_SESSION_URIS = "com.sahl.extra.SESSION_URIS"
+        private const val STATE_ACTIVE_URI = "state_active_uri"
+        private const val STATE_ACTIVE_BUCKET = "state_active_bucket"
+        private const val STATE_CAMERA_ROLL = "state_camera_roll"
+        private const val STATE_SESSION_URIS = "state_session_uris"
+
         var pendingItems: List<MediaItem> = emptyList()
         var knownAlbumNames: List<String> = emptyList()
     }
@@ -51,20 +59,34 @@ class ViewerActivity : ComponentActivity() {
     private lateinit var btnEdit: TextView
     private var chromeVisible = true
     private var pendingVaultFile: File? = null
+    private var pendingTrashItemKey: String? = null
+    private var savedActiveUri: String? = null
+    private var savedBucket: String? = null
+    private var isCameraRoll: Boolean = false
+    private var sessionUris: ArrayList<Uri> = arrayListOf()
     private val viewerExecutor = Executors.newFixedThreadPool(2)
-    private val activeVideoViews = HashMap<Int, VideoView>()
+    private val activeVideoViews = HashMap<String, VideoView>()
 
     private val trashLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { res ->
+        val targetKey = pendingTrashItemKey
+        pendingTrashItemKey = null
         if (res.resultCode == RESULT_OK) {
             if (pendingVaultFile != null) {
                 pendingVaultFile = null
                 Toast.makeText(this, R.string.vault_added, Toast.LENGTH_SHORT).show()
             }
-            val pos = pager.currentItem
+            val pos = if (targetKey != null) {
+                items.indexOfFirst { it.uriString == targetKey }
+            } else {
+                pager.currentItem
+            }
             if (pos in items.indices) {
-                items.removeAt(pos)
+                val removed = items.removeAt(pos)
+                activeVideoViews.remove(removed.uriString)?.let { vv ->
+                    try { vv.stopPlayback() } catch (_: Exception) { }
+                }
                 if (items.isEmpty()) {
                     setResult(RESULT_OK)
                     finish()
@@ -88,6 +110,73 @@ class ViewerActivity : ComponentActivity() {
         }
     }
 
+    private fun extractSessionUris(sourceIntent: Intent, savedState: Bundle?): ArrayList<Uri> {
+        val fromSaved = if (savedState != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                savedState.getParcelableArrayList(STATE_SESSION_URIS, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                savedState.getParcelableArrayList<Uri>(STATE_SESSION_URIS)
+            }
+        } else null
+        if (!fromSaved.isNullOrEmpty()) return ArrayList(fromSaved)
+
+        val fromIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            sourceIntent.getParcelableArrayListExtra(EXTRA_SESSION_URIS, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            sourceIntent.getParcelableArrayListExtra<Uri>(EXTRA_SESSION_URIS)
+        }
+        return if (fromIntent != null) ArrayList(fromIntent) else arrayListOf()
+    }
+
+    private fun findIndexByUri(list: List<MediaItem>, targetUriStr: String): Int {
+        val exact = list.indexOfFirst { it.uriString == targetUriStr }
+        if (exact >= 0) return exact
+        val targetKey = MediaRepo.canonicalMediaKey(Uri.parse(targetUriStr))
+        return list.indexOfFirst { MediaRepo.canonicalMediaKey(it.uri) == targetKey }
+    }
+
+    private fun loadExternalContextAsync(
+        targetUri: Uri,
+        fallbackMime: String?,
+        cameraRoll: Boolean,
+        sessions: List<Uri>,
+        restoredBucket: String?
+    ) {
+        if (viewerExecutor.isShutdown) return
+        viewerExecutor.execute {
+            val loaded = if (restoredBucket != null && !cameraRoll && sessions.isEmpty()) {
+                val bucketList = MediaRepo.loadBucketMedia(this, restoredBucket, includeHidden = false)
+                if (bucketList.isNotEmpty()) {
+                    val targetKey = MediaRepo.canonicalMediaKey(targetUri)
+                    if (bucketList.any { MediaRepo.canonicalMediaKey(it.uri) == targetKey }) {
+                        bucketList
+                    } else {
+                        val resolved = MediaRepo.loadMediaByUri(this, targetUri, includeHidden = true)
+                            ?: MediaRepo.buildFallbackItem(this, targetUri, fallbackMime)
+                        (bucketList + resolved).sortedByDescending { it.dateAddedSec }
+                    }
+                } else {
+                    MediaRepo.loadExternalViewerContext(this, targetUri, fallbackMime, false, emptyList())
+                }
+            } else {
+                MediaRepo.loadExternalViewerContext(this, targetUri, fallbackMime, cameraRoll, sessions)
+            }
+            if (loaded.isEmpty()) return@execute
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val anchorUri = currentItem()?.uriString ?: targetUri.toString()
+                items.clear()
+                items.addAll(loaded)
+                pager.adapter?.notifyDataSetChanged()
+                val idx = findIndexByUri(items, anchorUri).coerceAtLeast(0)
+                pager.setCurrentItem(idx, false)
+                updateHeader()
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
@@ -95,23 +184,37 @@ class ViewerActivity : ComponentActivity() {
 
         val externalUri: Uri? = intent.data
         val startIndex = intent.getIntExtra("index", 0)
-        items = if (pendingItems.isNotEmpty() && externalUri == null) {
-            pendingItems.toMutableList()
+        savedActiveUri = savedInstanceState?.getString(STATE_ACTIVE_URI)
+        savedBucket = savedInstanceState?.getString(STATE_ACTIVE_BUCKET)
+        isCameraRoll = savedInstanceState?.getBoolean(STATE_CAMERA_ROLL, false)
+            ?: intent.getBooleanExtra(EXTRA_CAMERA_ROLL, false)
+        sessionUris = extractSessionUris(intent, savedInstanceState)
+
+        var asyncLoadTarget: Uri? = null
+        var asyncFallbackMime: String? = null
+        var asyncBucket: String? = null
+        var initialIndex = startIndex
+
+        if (pendingItems.isNotEmpty() && externalUri == null) {
+            items = pendingItems.toMutableList()
+            val savedUri = savedActiveUri
+            if (savedUri != null) {
+                val found = findIndexByUri(items, savedUri)
+                if (found >= 0) initialIndex = found
+            }
         } else if (externalUri != null) {
-            val mime = intent.type ?: contentResolver.getType(externalUri) ?: "image/*"
-            mutableListOf(
-                MediaItem(
-                    id = System.currentTimeMillis(),
-                    uriString = externalUri.toString(),
-                    name = externalUri.lastPathSegment ?: "media",
-                    bucket = "",
-                    dateAddedSec = System.currentTimeMillis() / 1000L,
-                    sizeBytes = 0L,
-                    durationMs = 0L,
-                    isVideo = mime.startsWith("video"),
-                    mimeType = mime
-                )
-            )
+            val anchorUri = savedActiveUri?.let { Uri.parse(it) } ?: externalUri
+            items = mutableListOf(MediaRepo.buildFallbackItem(this, anchorUri, intent.type))
+            initialIndex = 0
+            asyncLoadTarget = anchorUri
+            asyncFallbackMime = intent.type
+            asyncBucket = savedBucket
+        } else if (savedActiveUri != null) {
+            val restoredUri = Uri.parse(savedActiveUri)
+            items = mutableListOf(MediaRepo.buildFallbackItem(this, restoredUri, null))
+            initialIndex = 0
+            asyncLoadTarget = restoredUri
+            asyncBucket = savedBucket
         } else {
             finish()
             return
@@ -130,13 +233,14 @@ class ViewerActivity : ComponentActivity() {
                 page.scaleX = s
                 page.scaleY = s
             }
-            setCurrentItem(startIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0)), false)
+            setCurrentItem(initialIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0)), false)
             registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
                 override fun onPageSelected(position: Int) {
                     updateHeader()
-                    activeVideoViews.forEach { (pos, vv) ->
-                        if (pos != position && vv.isPlaying) {
-                            vv.pause()
+                    val activeKey = items.getOrNull(position)?.uriString
+                    activeVideoViews.forEach { (key, vv) ->
+                        if (key != activeKey) {
+                            try { if (vv.isPlaying) vv.pause() } catch (_: Exception) { }
                         }
                     }
                 }
@@ -214,6 +318,21 @@ class ViewerActivity : ComponentActivity() {
 
         setContentView(root)
         updateHeader()
+
+        asyncLoadTarget?.let { uri ->
+            loadExternalContextAsync(uri, asyncFallbackMime, isCameraRoll, sessionUris, asyncBucket)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val cur = if (::pager.isInitialized) currentItem() else null
+        (cur?.uriString ?: savedActiveUri)?.let { outState.putString(STATE_ACTIVE_URI, it) }
+        (cur?.bucket?.takeIf { it.isNotBlank() } ?: savedBucket)?.let { outState.putString(STATE_ACTIVE_BUCKET, it) }
+        outState.putBoolean(STATE_CAMERA_ROLL, isCameraRoll)
+        if (sessionUris.isNotEmpty()) {
+            outState.putParcelableArrayList(STATE_SESSION_URIS, ArrayList(sessionUris))
+        }
     }
 
     override fun onPause() {
@@ -356,28 +475,42 @@ class ViewerActivity : ComponentActivity() {
 
     private fun showInfo() {
         val item = currentItem() ?: return
-        val details = MediaRepo.readExifDetails(this, item)
-        val b = AlertDialog.Builder(this)
-            .setTitle(R.string.action_info)
-            .setMessage(details.summary)
-            .setPositiveButton(android.R.string.ok, null)
-        details.latLong?.let { ll ->
-            b.setNeutralButton(R.string.open_in_maps) { _, _ ->
-                try {
-                    val geo = Uri.parse("geo:${ll[0]},${ll[1]}?q=${ll[0]},${ll[1]}")
-                    startActivity(Intent(Intent.ACTION_VIEW, geo))
-                } catch (_: Exception) { }
+        if (viewerExecutor.isShutdown) return
+        viewerExecutor.execute {
+            val details = MediaRepo.readExifDetails(this, item)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val b = AlertDialog.Builder(this)
+                    .setTitle(R.string.action_info)
+                    .setMessage(details.summary)
+                    .setPositiveButton(android.R.string.ok, null)
+                details.latLong?.let { ll ->
+                    b.setNeutralButton(R.string.open_in_maps) { _, _ ->
+                        try {
+                            val geo = Uri.parse("geo:${ll[0]},${ll[1]}?q=${ll[0]},${ll[1]}")
+                            startActivity(Intent(Intent.ACTION_VIEW, geo))
+                        } catch (_: Exception) { }
+                    }
+                }
+                b.show()
             }
         }
-        b.show()
     }
 
     private fun trashCurrent() {
         val item = currentItem() ?: return
+        trashItem(item)
+    }
+
+    private fun trashItem(item: MediaItem) {
         try {
+            pendingTrashItemKey = item.uriString
             val pi = MediaStore.createTrashRequest(contentResolver, listOf(item.uri), true)
             trashLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
         } catch (_: Exception) {
+            pendingTrashItemKey = null
+            pendingVaultFile?.delete()
+            pendingVaultFile = null
             Toast.makeText(this, "Cannot delete this item", Toast.LENGTH_SHORT).show()
         }
     }
@@ -411,11 +544,12 @@ class ViewerActivity : ComponentActivity() {
         Thread {
             val dest = MediaRepo.copyToAlbum(this, item, targetAlbum)
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 if (dest != null) {
                     setResult(RESULT_OK)
                     if (moveAfterCopy) {
                         Toast.makeText(this, getString(R.string.moved_to_album, targetAlbum), Toast.LENGTH_SHORT).show()
-                        trashCurrent()
+                        trashItem(item)
                     } else {
                         Toast.makeText(this, getString(R.string.copied_to_album, targetAlbum), Toast.LENGTH_SHORT).show()
                     }
@@ -446,9 +580,10 @@ class ViewerActivity : ComponentActivity() {
                         viewerExecutor.execute {
                             val vaultFile = MediaRepo.moveToVault(this, item)
                             runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
                                 if (vaultFile != null) {
                                     pendingVaultFile = vaultFile
-                                    trashCurrent()
+                                    trashItem(item)
                                 }
                             }
                         }
@@ -537,20 +672,23 @@ class ViewerActivity : ComponentActivity() {
     inner class ViewerAdapter : RecyclerView.Adapter<ViewerAdapter.VH>() {
         inner class VH(val container: FrameLayout) : RecyclerView.ViewHolder(container) {
             var ownedBitmap: Bitmap? = null
-            var boundPosition: Int = -1
+            var boundKey: String? = null
             var videoView: VideoView? = null
             var handler: Handler? = null
 
             fun cleanup() {
                 handler?.removeCallbacksAndMessages(null)
                 handler = null
-                videoView?.let { vv ->
+                val currentVv = videoView
+                currentVv?.let { vv ->
                     try { vv.stopPlayback() } catch (_: Exception) { }
                 }
                 videoView = null
-                if (boundPosition >= 0) {
-                    activeVideoViews.remove(boundPosition)
-                    boundPosition = -1
+                boundKey?.let { key ->
+                    if (currentVv == null || activeVideoViews[key] === currentVv) {
+                        activeVideoViews.remove(key)
+                    }
+                    boundKey = null
                 }
                 container.removeAllViews()
                 ownedBitmap?.let { bmp ->
@@ -585,9 +723,10 @@ class ViewerActivity : ComponentActivity() {
         @SuppressLint("ClickableViewAccessibility")
         override fun onBindViewHolder(holder: VH, position: Int) {
             holder.cleanup()
-            holder.boundPosition = position
             val item = items[position]
-            holder.container.tag = item.id
+            val itemKey = item.uriString
+            holder.boundKey = itemKey
+            holder.container.tag = itemKey
             if (item.isVideo) {
                 val ctx = holder.container.context
                 val dp = ctx.resources.displayMetrics.density
@@ -603,7 +742,7 @@ class ViewerActivity : ComponentActivity() {
                     setVideoURI(item.uri)
                 }
                 holder.videoView = vv
-                activeVideoViews[position] = vv
+                activeVideoViews[itemKey] = vv
                 holder.container.addView(vv, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
 
                 val seekToast = TextView(ctx).apply {
@@ -771,7 +910,7 @@ class ViewerActivity : ComponentActivity() {
                         val bmp = MediaRepo.decodeSampledBitmap(this@ViewerActivity, item.uri)
                         runOnUiThread {
                             if (bmp != null) {
-                                if (holder.container.tag == item.id && !isFinishing && !isDestroyed) {
+                                if (holder.container.tag == itemKey && !isFinishing && !isDestroyed) {
                                     holder.ownedBitmap = bmp
                                     zv.setImageBitmap(bmp)
                                 } else {

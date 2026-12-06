@@ -71,9 +71,14 @@ object PdfAndCollageHelper {
             }
             val uri = cr.insert(collection, values) ?: return null
             return try {
-                cr.openOutputStream(uri)?.use { doc.writeTo(it) }
+                val out = cr.openOutputStream(uri) ?: throw java.io.IOException("Cannot open output stream")
+                out.use {
+                    doc.writeTo(it)
+                    it.flush()
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    cr.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                    val updated = cr.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                    if (updated <= 0) throw java.io.IOException("Failed to clear IS_PENDING")
                 }
                 uri
             } catch (_: Exception) {
@@ -217,11 +222,23 @@ object PdfAndCollageHelper {
             }
             val cr = context.contentResolver
             val uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-            cr.openOutputStream(uri)?.use { out.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                cr.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+            return try {
+                val stream = cr.openOutputStream(uri) ?: throw java.io.IOException("Cannot open output stream")
+                val ok = stream.use {
+                    val compressed = out.compress(Bitmap.CompressFormat.JPEG, 95, it)
+                    it.flush()
+                    compressed
+                }
+                if (!ok) throw java.io.IOException("JPEG compression failed")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val updated = cr.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                    if (updated <= 0) throw java.io.IOException("Failed to clear IS_PENDING")
+                }
+                uri
+            } catch (_: Exception) {
+                try { cr.delete(uri, null, null) } catch (_: Exception) { }
+                null
             }
-            return uri
         } catch (_: Exception) {
             return null
         } finally {
