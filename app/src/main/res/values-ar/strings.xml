@@ -141,4 +141,23 @@
     <string name="settings_sahl_union">اتحاد سهل</string>
     <string name="sahl_union_downloading">جارٍ تحميل %1$s…</string>
     <string name="action_pdf">PDF</string>
+    <string name="editor_redo">إعادة</string>
+    <string name="editor_adjust">ضبط</string>
+    <string name="editor_pen">قلم</string>
+    <string name="editor_highlighter">تمييز</string>
+    <string name="editor_clear">مسح</string>
+    <string name="editor_stroke_size">الحجم</string>
+    <string name="info_copy_details">نسخ التفاصيل</string>
+    <string name="info_copied">تم نسخ التفاصيل</string>
+    <string name="info_done">تم</string>
+    <string name="info_filename">اسم الملف</string>
+    <string name="info_album">الألبوم</string>
+    <string name="info_size">الحجم</string>
+    <string name="info_date">التاريخ والوقت</string>
+    <string name="info_resolution">الأبعاد</string>
+    <string name="info_duration">المدة</string>
+    <string name="info_camera">الكاميرا</string>
+    <string name="info_exif">التفاصيل</string>
+    <string name="info_gps">الموقع</string>
+    <string name="more_options">خيارات إضافية</string>
 </resources>

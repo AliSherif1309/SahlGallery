@@ -1,7 +1,7 @@
 package com.sahl.gallery
 
 import android.app.Activity
-import android.app.AlertDialog
+import android.app.Dialog
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -39,7 +39,7 @@ class VaultActivity : Activity() {
     private lateinit var emptyText: TextView
     private var unlocked = false
     private var authInProgress = false
-    private var activeDialog: AlertDialog? = null
+    private var activeDialog: Dialog? = null
     private val files = mutableListOf<File>()
     private val vaultExecutor = Executors.newFixedThreadPool(2)
     private val thumbCache = object : LruCache<String, Bitmap>(
@@ -303,22 +303,24 @@ class VaultActivity : Activity() {
             }
         }
 
-        val dlg = AlertDialog.Builder(this)
-            .setView(container)
-            .setPositiveButton(R.string.trash_restore) { _, _ ->
-                restoreVaultFile(f)
-            }
-            .setNegativeButton(R.string.vault_delete) { _, _ ->
+        val dlg = SahlUi.sahlAlertDialog(
+            c = this,
+            title = f.name,
+            customView = container,
+            positiveLabel = getString(R.string.trash_restore),
+            onPositive = { restoreVaultFile(f) },
+            neutralLabel = getString(R.string.vault_delete),
+            onNeutral = {
                 thumbCache.remove(f.absolutePath)
                 f.delete()
                 loadVault()
-            }
-            .setNeutralButton(android.R.string.cancel, null)
-            .setOnDismissListener {
-                try { vv.stopPlayback() } catch (_: Exception) { }
-                if (activeDialog === it) activeDialog = null
-            }
-            .show()
+            },
+            negativeLabel = getString(android.R.string.cancel)
+        )
+        dlg.setOnDismissListener {
+            try { vv.stopPlayback() } catch (_: Exception) { }
+            if (activeDialog === it) activeDialog = null
+        }
         activeDialog = dlg
     }
 
@@ -421,23 +423,25 @@ class VaultActivity : Activity() {
                             setImageBitmap(bmp)
                             adjustViewBounds = true
                         }
-                        val dlg = AlertDialog.Builder(this@VaultActivity)
-                            .setView(preview)
-                            .setPositiveButton(R.string.trash_restore) { _, _ ->
-                                restoreVaultFile(f)
-                            }
-                            .setNegativeButton(R.string.vault_delete) { _, _ ->
+                        val dlg = SahlUi.sahlAlertDialog(
+                            c = this@VaultActivity,
+                            title = f.name,
+                            customView = preview,
+                            positiveLabel = getString(R.string.trash_restore),
+                            onPositive = { restoreVaultFile(f) },
+                            neutralLabel = getString(R.string.vault_delete),
+                            onNeutral = {
                                 thumbCache.remove(f.absolutePath)
                                 f.delete()
                                 loadVault()
-                            }
-                            .setNeutralButton(android.R.string.cancel, null)
-                            .setOnDismissListener {
-                                preview.setImageDrawable(null)
-                                bmp?.recycle()
-                                if (activeDialog === it) activeDialog = null
-                            }
-                            .show()
+                            },
+                            negativeLabel = getString(android.R.string.cancel)
+                        )
+                        dlg.setOnDismissListener {
+                            preview.setImageDrawable(null)
+                            bmp?.recycle()
+                            if (activeDialog === it) activeDialog = null
+                        }
                         activeDialog = dlg
                     }
                 }

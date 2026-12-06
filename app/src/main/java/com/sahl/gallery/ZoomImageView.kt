@@ -68,6 +68,8 @@ class ZoomImageView(context: Context) : ImageView(context) {
         fitToScreen()
     }
 
+    fun isZoomed(): Boolean = currentScale > 1.02f
+
     fun fitToScreen() {
         val d = drawable ?: return
         val vw = width.toFloat()
@@ -116,10 +118,14 @@ class ZoomImageView(context: Context) : ImageView(context) {
             MotionEvent.ACTION_DOWN -> {
                 lastTouch.set(event.x, event.y)
                 isDragging = true
-                parent?.requestDisallowInterceptTouchEvent(currentScale > 1.05f)
+                parent?.requestDisallowInterceptTouchEvent(isZoomed())
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                isDragging = false
+                parent?.requestDisallowInterceptTouchEvent(true)
             }
             MotionEvent.ACTION_MOVE -> {
-                if (isDragging && !scaleDetector.isInProgress && currentScale > 1.05f && event.pointerCount == 1) {
+                if (isDragging && !scaleDetector.isInProgress && isZoomed() && event.pointerCount == 1) {
                     val dx = event.x - lastTouch.x
                     val dy = event.y - lastTouch.y
                     imgMatrix.postTranslate(dx, dy)
