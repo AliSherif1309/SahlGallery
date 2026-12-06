@@ -4,10 +4,13 @@ import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.WallpaperManager
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -15,6 +18,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.text.TextUtils
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -23,6 +27,7 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
@@ -44,6 +49,8 @@ class ViewerActivity : ComponentActivity() {
         private const val STATE_ACTIVE_BUCKET = "state_active_bucket"
         private const val STATE_CAMERA_ROLL = "state_camera_roll"
         private const val STATE_SESSION_URIS = "state_session_uris"
+        private const val FAVORITE_GOLD = 0xFFD4AF37.toInt()
+        private const val BAR_RIPPLE_COLOR = 0x33FFFFFF
 
         var pendingItems: List<MediaItem> = emptyList()
         var knownAlbumNames: List<String> = emptyList()
@@ -55,9 +62,12 @@ class ViewerActivity : ComponentActivity() {
     private lateinit var topBar: LinearLayout
     private lateinit var bottomBar: LinearLayout
     private lateinit var titleText: TextView
-    private lateinit var btnFav: TextView
-    private lateinit var btnEdit: TextView
+    private lateinit var btnFavIcon: ImageView
+    private lateinit var btnFavLabel: TextView
+    private lateinit var btnEdit: LinearLayout
     private var chromeVisible = true
+    private var activeItemId: Long? = null
+    private var isResumed = false
     private var pendingVaultFile: File? = null
     private var pendingTrashItemKey: String? = null
     private var savedActiveUri: String? = null
@@ -66,6 +76,7 @@ class ViewerActivity : ComponentActivity() {
     private var sessionUris: ArrayList<Uri> = arrayListOf()
     private val viewerExecutor = Executors.newFixedThreadPool(2)
     private val activeVideoViews = HashMap<String, VideoView>()
+    private val activePlayButtons = HashMap<String, TextView>()
 
     private val trashLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
@@ -87,11 +98,13 @@ class ViewerActivity : ComponentActivity() {
                 activeVideoViews.remove(removed.uriString)?.let { vv ->
                     try { vv.stopPlayback() } catch (_: Exception) { }
                 }
+                activePlayButtons.remove(removed.uriString)
                 if (items.isEmpty()) {
                     setResult(RESULT_OK)
                     finish()
                 } else {
                     pager.adapter?.notifyItemRemoved(pos)
+                    activeItemId = currentItem()?.id
                     updateHeader()
                     setResult(RESULT_OK)
                 }
@@ -171,8 +184,36 @@ class ViewerActivity : ComponentActivity() {
                 items.addAll(loaded)
                 pager.adapter?.notifyDataSetChanged()
                 val idx = findIndexByUri(items, anchorUri).coerceAtLeast(0)
+                activeItemId = items.getOrNull(idx)?.id
                 pager.setCurrentItem(idx, false)
                 updateHeader()
+            }
+        }
+    }
+
+    private fun viewerCircleRipple(): Drawable {
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.WHITE)
+        }
+        return RippleDrawable(ColorStateList.valueOf(BAR_RIPPLE_COLOR), null, mask)
+    }
+
+    private fun viewerRoundedRipple(radiusDp: Float = 12f): Drawable {
+        val mask = GradientDrawable().apply {
+            setColor(Color.WHITE)
+            cornerRadius = SahlUi.dpf(this, radiusDp)
+        }
+        return RippleDrawable(ColorStateList.valueOf(BAR_RIPPLE_COLOR), null, mask)
+    }
+
+    private fun pauseAllVideos(exceptKey: String? = null) {
+        activeVideoViews.forEach { (key, vv) ->
+            if (key != exceptKey) {
+                try {
+                    if (vv.isPlaying) vv.pause()
+                } catch (_: Exception) { }
+                activePlayButtons[key]?.text = "▶"
             }
         }
     }
@@ -180,6 +221,7 @@ class ViewerActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
+        SahlUi.applyEdgeToEdge(this, darkBars = true)
         favorites = MediaRepo.getFavorites(this)
 
         val externalUri: Uri? = intent.data
@@ -222,6 +264,8 @@ class ViewerActivity : ComponentActivity() {
 
         val dp = resources.displayMetrics.density
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val clampedInitialIndex = initialIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
+        activeItemId = items.getOrNull(clampedInitialIndex)?.id
 
         pager = ViewPager2(this).apply {
             adapter = ViewerAdapter()
@@ -233,15 +277,18 @@ class ViewerActivity : ComponentActivity() {
                 page.scaleX = s
                 page.scaleY = s
             }
-            setCurrentItem(initialIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0)), false)
+            setCurrentItem(clampedInitialIndex, false)
             registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
                 override fun onPageSelected(position: Int) {
+                    val activeItem = items.getOrNull(position)
+                    activeItemId = activeItem?.id
                     updateHeader()
-                    val activeKey = items.getOrNull(position)?.uriString
-                    activeVideoViews.forEach { (key, vv) ->
-                        if (key != activeKey) {
-                            try { if (vv.isPlaying) vv.pause() } catch (_: Exception) { }
-                        }
+                    pauseAllVideos(exceptKey = activeItem?.uriString)
+                }
+
+                override fun onPageScrollStateChanged(state: Int) {
+                    if (state == ViewPager2.SCROLL_STATE_DRAGGING) {
+                        pauseAllVideos()
                     }
                 }
             })
@@ -255,63 +302,133 @@ class ViewerActivity : ComponentActivity() {
             setBackgroundColor(Color.argb(150, 0, 0, 0))
             setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
         }
-        topBar.addView(TextView(this).apply {
-            text = "←"
-            textSize = 22f
-            setTextColor(Color.WHITE)
-            setPadding((8 * dp).toInt(), (4 * dp).toInt(), (14 * dp).toInt(), (4 * dp).toInt())
+        val iconBtnSize = SahlUi.dp(this, 40f)
+        val iconBtnPad = SahlUi.dp(this, 8f)
+        val btnBack = ImageView(this).apply {
+            setImageResource(R.drawable.ic_back)
+            setColorFilter(Color.WHITE)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            contentDescription = getString(R.string.back_cd)
+            background = viewerCircleRipple()
+            setPadding(iconBtnPad, iconBtnPad, iconBtnPad, iconBtnPad)
+            layoutParams = LinearLayout.LayoutParams(iconBtnSize, iconBtnSize).apply {
+                marginEnd = SahlUi.dp(this@ViewerActivity, 6f)
+            }
+            isClickable = true
+            isFocusable = true
             setOnClickListener { finish() }
-        })
+        }
+        topBar.addView(btnBack)
         titleText = TextView(this).apply {
-            textSize = 15f
-            typeface = Typeface.DEFAULT_BOLD
+            textSize = 15.5f
+            SahlUi.applyFont(this, bold = true)
             setTextColor(Color.WHITE)
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
         topBar.addView(titleText)
-        topBar.addView(TextView(this).apply {
-            text = "⋮"
-            textSize = 22f
-            setTextColor(Color.WHITE)
-            setPadding((12 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+        val btnMore = ImageView(this).apply {
+            setImageResource(R.drawable.ic_more_vert)
+            setColorFilter(Color.WHITE)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            contentDescription = "More options"
+            background = viewerCircleRipple()
+            setPadding(iconBtnPad, iconBtnPad, iconBtnPad, iconBtnPad)
+            layoutParams = LinearLayout.LayoutParams(iconBtnSize, iconBtnSize).apply {
+                marginStart = SahlUi.dp(this@ViewerActivity, 6f)
+            }
+            isClickable = true
+            isFocusable = true
             setOnClickListener { showMoreMenu() }
-        })
+        }
+        topBar.addView(btnMore)
         root.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
         // Bottom Bar
         bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.argb(160, 0, 0, 0))
-            setPadding((8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt())
+            setBackgroundColor(Color.argb(165, 0, 0, 0))
+            setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt())
         }
-        fun actionBtn(label: String, onClick: () -> Unit) = TextView(this).apply {
-            text = label
-            textSize = 12.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-            setPadding((4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt())
-            setOnClickListener { onClick() }
+        val bottomIconSz = SahlUi.dp(this, 22f)
+        fun actionBtn(iconRes: Int, label: String, onClick: () -> Unit): Triple<LinearLayout, ImageView, TextView> {
+            val iconView = ImageView(this).apply {
+                setImageResource(iconRes)
+                setColorFilter(Color.WHITE)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(bottomIconSz, bottomIconSz)
+            }
+            val labelView = TextView(this).apply {
+                text = label
+                textSize = 11f
+                SahlUi.applyFont(this, bold = false)
+                setTextColor(Color.WHITE)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                    topMargin = SahlUi.dp(this@ViewerActivity, 4f)
+                }
+            }
+            val container = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                background = viewerRoundedRipple(12f)
+                contentDescription = label
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                setPadding(
+                    SahlUi.dp(this@ViewerActivity, 4f),
+                    SahlUi.dp(this@ViewerActivity, 6f),
+                    SahlUi.dp(this@ViewerActivity, 4f),
+                    SahlUi.dp(this@ViewerActivity, 6f)
+                )
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onClick() }
+                addView(iconView)
+                addView(labelView)
+            }
+            return Triple(container, iconView, labelView)
         }
-        btnFav = actionBtn("♡ ${getString(R.string.action_favorite)}") { toggleFav() }
-        btnEdit = actionBtn(getString(R.string.action_edit)) { openEditor() }
-        val btnShare = actionBtn("↗ ${getString(R.string.action_share)}") { showShareSheet() }
-        val btnInfo = actionBtn("ⓘ ${getString(R.string.action_info)}") { showInfo() }
-        val btnDelete = actionBtn(getString(R.string.action_delete)) { trashCurrent() }
 
-        bottomBar.addView(btnFav)
+        val (favBtn, favIcon, favLabel) = actionBtn(R.drawable.ic_favorite_border, getString(R.string.action_favorite)) { toggleFav() }
+        btnFavIcon = favIcon
+        btnFavLabel = favLabel
+        val (editBtn, _, _) = actionBtn(R.drawable.ic_edit, getString(R.string.action_edit)) { openEditor() }
+        btnEdit = editBtn
+        val (btnShare, _, _) = actionBtn(R.drawable.ic_share, getString(R.string.action_share)) { showShareSheet() }
+        val (btnInfo, _, _) = actionBtn(R.drawable.ic_info, getString(R.string.action_info)) { showInfo() }
+        val (btnDelete, _, _) = actionBtn(R.drawable.ic_trash, getString(R.string.action_delete)) { trashCurrent() }
+
+        bottomBar.addView(favBtn)
         bottomBar.addView(btnEdit)
         bottomBar.addView(btnShare)
         bottomBar.addView(btnInfo)
         bottomBar.addView(btnDelete)
         root.addView(bottomBar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         root.setOnApplyWindowInsetsListener { _, insets ->
-            val ins = insets.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout())
-            topBar.setPadding((12 * dp).toInt() + ins.left, (10 * dp).toInt() + ins.top, (12 * dp).toInt() + ins.right, (10 * dp).toInt())
-            bottomBar.setPadding((8 * dp).toInt() + ins.left, (10 * dp).toInt(), (8 * dp).toInt() + ins.right, (10 * dp).toInt() + ins.bottom)
+            val topIns = insets.getInsets(
+                android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.displayCutout()
+            )
+            val navIns = insets.getInsets(
+                android.view.WindowInsets.Type.navigationBars() or android.view.WindowInsets.Type.displayCutout()
+            )
+            val sideLeft = maxOf(topIns.left, navIns.left)
+            val sideRight = maxOf(topIns.right, navIns.right)
+            topBar.setPadding(
+                (12 * dp).toInt() + sideLeft,
+                (10 * dp).toInt() + topIns.top,
+                (12 * dp).toInt() + sideRight,
+                (10 * dp).toInt()
+            )
+            bottomBar.setPadding(
+                (8 * dp).toInt() + sideLeft,
+                (8 * dp).toInt(),
+                (8 * dp).toInt() + sideRight,
+                (8 * dp).toInt() + navIns.bottom
+            )
             insets
         }
         root.requestApplyInsets()
@@ -335,10 +452,14 @@ class ViewerActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        isResumed = true
+    }
+
     override fun onPause() {
-        activeVideoViews.values.forEach { vv ->
-            try { if (vv.isPlaying) vv.pause() } catch (_: Exception) { }
-        }
+        isResumed = false
+        pauseAllVideos()
         super.onPause()
     }
 
@@ -347,6 +468,7 @@ class ViewerActivity : ComponentActivity() {
             try { vv.stopPlayback() } catch (_: Exception) { }
         }
         activeVideoViews.clear()
+        activePlayButtons.clear()
         viewerExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -357,7 +479,10 @@ class ViewerActivity : ComponentActivity() {
         val item = currentItem() ?: return
         titleText.text = item.name
         val isFav = favorites.contains(item.id)
-        btnFav.text = if (isFav) "♥ ${getString(R.string.action_favorite)}" else "♡ ${getString(R.string.action_favorite)}"
+        btnFavIcon.setImageResource(if (isFav) R.drawable.ic_favorite_filled else R.drawable.ic_favorite_border)
+        val favColor = if (isFav) FAVORITE_GOLD else Color.WHITE
+        btnFavIcon.setColorFilter(favColor)
+        btnFavLabel.setTextColor(favColor)
         btnEdit.visibility = if (item.isVideo) View.GONE else View.VISIBLE
     }
 
@@ -681,12 +806,14 @@ class ViewerActivity : ComponentActivity() {
                 handler = null
                 val currentVv = videoView
                 currentVv?.let { vv ->
+                    try { if (vv.isPlaying) vv.pause() } catch (_: Exception) { }
                     try { vv.stopPlayback() } catch (_: Exception) { }
                 }
                 videoView = null
                 boundKey?.let { key ->
                     if (currentVv == null || activeVideoViews[key] === currentVv) {
                         activeVideoViews.remove(key)
+                        activePlayButtons.remove(key)
                     }
                     boundKey = null
                 }
@@ -716,6 +843,9 @@ class ViewerActivity : ComponentActivity() {
         override fun onViewDetachedFromWindow(holder: VH) {
             holder.videoView?.let { vv ->
                 try { if (vv.isPlaying) vv.pause() } catch (_: Exception) { }
+            }
+            holder.boundKey?.let { key ->
+                activePlayButtons[key]?.text = "▶"
             }
             super.onViewDetachedFromWindow(holder)
         }
@@ -748,7 +878,7 @@ class ViewerActivity : ComponentActivity() {
                 val seekToast = TextView(ctx).apply {
                     visibility = View.GONE
                     textSize = 16f
-                    typeface = Typeface.DEFAULT_BOLD
+                    SahlUi.applyFont(this, bold = true)
                     setTextColor(Color.WHITE)
                     background = GradientDrawable().apply {
                         setColor(0xAA000000.toInt())
@@ -767,8 +897,18 @@ class ViewerActivity : ComponentActivity() {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                 }
-                val tvCur = TextView(ctx).apply { text = "0:00"; textSize = 11.5f; setTextColor(Color.WHITE) }
-                val tvTotal = TextView(ctx).apply { text = MediaRepo.formatDuration(videoDurMs); textSize = 11.5f; setTextColor(Color.LTGRAY) }
+                val tvCur = TextView(ctx).apply {
+                    text = "0:00"
+                    textSize = 11.5f
+                    SahlUi.applyFont(this, bold = false)
+                    setTextColor(Color.WHITE)
+                }
+                val tvTotal = TextView(ctx).apply {
+                    text = MediaRepo.formatDuration(videoDurMs)
+                    textSize = 11.5f
+                    SahlUi.applyFont(this, bold = false)
+                    setTextColor(Color.LTGRAY)
+                }
                 val sb = SeekBar(ctx).apply {
                     layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
                     setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -787,6 +927,17 @@ class ViewerActivity : ComponentActivity() {
                 seekRow.addView(tvTotal)
                 overlay.addView(seekRow)
 
+                val tick = object : Runnable {
+                    override fun run() {
+                        if (vv.isAttachedToWindow) {
+                            val pos = vv.currentPosition
+                            sb.progress = pos
+                            tvCur.text = MediaRepo.formatDuration(pos.toLong())
+                            handler.postDelayed(this, 300L)
+                        }
+                    }
+                }
+
                 val ctrlRow = LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER
@@ -795,20 +946,24 @@ class ViewerActivity : ComponentActivity() {
                 fun vBtn(lbl: String, onClick: (TextView) -> Unit): TextView = TextView(ctx).apply {
                     text = lbl
                     textSize = 12f
-                    typeface = Typeface.DEFAULT_BOLD
+                    SahlUi.applyFont(this, bold = true)
                     setTextColor(Color.WHITE)
                     setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
                     setOnClickListener { onClick(this) }
                 }
-                val btnPlay = vBtn("⏸") { b ->
+                val btnPlay = vBtn("▶") { b ->
                     if (vv.isPlaying) {
                         vv.pause()
                         b.text = "▶"
                     } else {
+                        pauseAllVideos(exceptKey = itemKey)
                         vv.start()
                         b.text = "⏸"
+                        handler.removeCallbacks(tick)
+                        handler.post(tick)
                     }
                 }
+                activePlayButtons[itemKey] = btnPlay
                 val btnMute = vBtn("🔊") { b ->
                     isMuted = !isMuted
                     val vol = if (isMuted) 0f else 1f
@@ -853,25 +1008,24 @@ class ViewerActivity : ComponentActivity() {
                     bottomMargin = (68 * dp).toInt()
                 })
 
-                val tick = object : Runnable {
-                    override fun run() {
-                        if (vv.isAttachedToWindow) {
-                            val pos = vv.currentPosition
-                            sb.progress = pos
-                            tvCur.text = MediaRepo.formatDuration(pos.toLong())
-                            handler.postDelayed(this, 300L)
-                        }
-                    }
-                }
-
                 vv.setOnPreparedListener { mp ->
                     mediaPlayer = mp
                     mp.isLooping = true
                     videoDurMs = mp.duration.toLong().coerceAtLeast(1000L)
                     sb.max = videoDurMs.toInt()
                     tvTotal.text = MediaRepo.formatDuration(videoDurMs)
-                    vv.start()
-                    handler.post(tick)
+                    try {
+                        vv.seekTo(1)
+                    } catch (_: Exception) { }
+                    if (item.id == activeItemId && isResumed) {
+                        pauseAllVideos(exceptKey = itemKey)
+                        vv.start()
+                        btnPlay.text = "⏸"
+                        handler.removeCallbacks(tick)
+                        handler.post(tick)
+                    } else {
+                        btnPlay.text = "▶"
+                    }
                 }
 
                 val gd = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
