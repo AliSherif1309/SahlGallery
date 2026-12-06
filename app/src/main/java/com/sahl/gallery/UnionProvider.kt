@@ -6,6 +6,7 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.Build
 import android.provider.MediaStore
 
 /**
@@ -28,26 +29,54 @@ class UnionProvider : ContentProvider() {
         val out = MatrixCursor(arrayOf("id", "name", "mime", "date", "uri"))
         try {
             val filesUri = MediaStore.Files.getContentUri("external")
-            val cols = arrayOf(
-                MediaStore.Files.FileColumns._ID,
-                MediaStore.Files.FileColumns.DISPLAY_NAME,
-                MediaStore.Files.FileColumns.MIME_TYPE,
-                MediaStore.Files.FileColumns.DATE_MODIFIED,
-                MediaStore.Files.FileColumns.MEDIA_TYPE
-            )
-            val sel = "${MediaStore.Files.FileColumns.MEDIA_TYPE}=? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE}=?"
+            val cols = ArrayList<String>(8).apply {
+                add(MediaStore.Files.FileColumns._ID)
+                add(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                add(MediaStore.Files.FileColumns.MIME_TYPE)
+                add(MediaStore.Files.FileColumns.DATE_MODIFIED)
+                add(MediaStore.Files.FileColumns.MEDIA_TYPE)
+                add(MediaStore.MediaColumns.RELATIVE_PATH)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    add(MediaStore.MediaColumns.IS_PENDING)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    add(MediaStore.MediaColumns.IS_TRASHED)
+                }
+            }
+            val selBuilder = StringBuilder("(${MediaStore.Files.FileColumns.MEDIA_TYPE}=? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE}=?)")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                selBuilder.append(" AND (${MediaStore.MediaColumns.IS_PENDING}=0 OR ${MediaStore.MediaColumns.IS_PENDING} IS NULL)")
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                selBuilder.append(" AND (${MediaStore.MediaColumns.IS_TRASHED}=0 OR ${MediaStore.MediaColumns.IS_TRASHED} IS NULL)")
+            }
             val args = arrayOf(
                 MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
                 MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString()
             )
-            c.contentResolver.query(filesUri, cols, sel, args, "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC")?.use { cur ->
+            c.contentResolver.query(filesUri, cols.toTypedArray(), selBuilder.toString(), args, "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC")?.use { cur ->
+                val iId = cur.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+                val iName = cur.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                val iMime = cur.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MIME_TYPE)
+                val iDate = cur.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_MODIFIED)
+                val iType = cur.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
+                val iRel = cur.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                val iPend = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) cur.getColumnIndex(MediaStore.MediaColumns.IS_PENDING) else -1
+                val iTrash = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) cur.getColumnIndex(MediaStore.MediaColumns.IS_TRASHED) else -1
+
                 var count = 0
                 while (cur.moveToNext() && count < limit) {
-                    val id = cur.getLong(0)
-                    val name = cur.getString(1) ?: ""
-                    val mime = cur.getString(2) ?: ""
-                    val date = cur.getLong(3) * 1000L
-                    val mediaType = cur.getInt(4)
+                    if (iPend >= 0 && cur.getInt(iPend) != 0) continue
+                    if (iTrash >= 0 && cur.getInt(iTrash) != 0) continue
+                    val rel = if (iRel >= 0) cur.getString(iRel) ?: "" else ""
+                    if (rel.split('/').any { it.startsWith(".") }) continue
+                    val name = cur.getString(iName) ?: ""
+                    if (name.startsWith(".")) continue
+
+                    val id = cur.getLong(iId)
+                    val mime = cur.getString(iMime) ?: ""
+                    val date = cur.getLong(iDate) * 1000L
+                    val mediaType = cur.getInt(iType)
                     val base = if (mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO)
                         MediaStore.Video.Media.EXTERNAL_CONTENT_URI
                     else
