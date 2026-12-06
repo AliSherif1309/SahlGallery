@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -16,17 +17,22 @@ import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.SeekBar
@@ -152,7 +158,8 @@ data class EditorStroke(
     val isMosaic: Boolean,
     val color: Int,
     val radiusNorm: Float,
-    val points: MutableList<PointF> = mutableListOf()
+    val points: MutableList<PointF> = mutableListOf(),
+    val isHighlighter: Boolean = false
 ) : EditorAnnotation()
 
 data class ArrowStroke(
@@ -174,7 +181,7 @@ data class TextCallout(
  *  - ColorMatrix preview + Straighten rotation preview
  *  - Before/After original comparison
  *  - Interactive free-drag crop box with corner/edge handles & rule-of-thirds grid
- *  - Mosaic/Blur, Pen, Arrow, and Text Callout annotations
+ *  - Mosaic/Blur, Pen/Highlighter (quadratic Bezier), Arrow, and Text Callout annotations
  */
 class EditorCanvasView(context: Context) : View(context) {
     var bitmap: Bitmap? = null
@@ -200,7 +207,10 @@ class EditorCanvasView(context: Context) : View(context) {
         }
     var brushMode: BrushMode = BrushMode.NONE
     var penColor: Int = Color.parseColor("#E53935")
+    var penWidthNorm: Float = 0.012f
+    var isHighlighterMode: Boolean = false
     val annotations = mutableListOf<EditorAnnotation>()
+    private val redoStack = mutableListOf<EditorAnnotation>()
 
     var isCropMode: Boolean = false
         set(value) {
@@ -212,6 +222,7 @@ class EditorCanvasView(context: Context) : View(context) {
 
     var onRequestTextCallout: ((posNorm: PointF) -> Unit)? = null
     var onCompareChanged: ((showingOriginal: Boolean) -> Unit)? = null
+    var onAnnotationsChanged: (() -> Unit)? = null
 
     private val imgRect = RectF()
     private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -254,18 +265,34 @@ class EditorCanvasView(context: Context) : View(context) {
 
     fun addTextCallout(posNorm: PointF, text: String) {
         annotations.add(TextCallout(posNorm, text, penColor))
+        redoStack.clear()
+        onAnnotationsChanged?.invoke()
         invalidate()
     }
 
+    fun canUndo(): Boolean = annotations.isNotEmpty()
+    fun canRedo(): Boolean = redoStack.isNotEmpty()
+
     fun undo(): Boolean {
         if (annotations.isEmpty()) return false
-        annotations.removeAt(annotations.lastIndex)
+        redoStack.add(annotations.removeAt(annotations.lastIndex))
+        onAnnotationsChanged?.invoke()
+        invalidate()
+        return true
+    }
+
+    fun redo(): Boolean {
+        if (redoStack.isEmpty()) return false
+        annotations.add(redoStack.removeAt(redoStack.lastIndex))
+        onAnnotationsChanged?.invoke()
         invalidate()
         return true
     }
 
     fun clearAnnotations() {
         annotations.clear()
+        redoStack.clear()
+        onAnnotationsChanged?.invoke()
         invalidate()
     }
 
@@ -370,7 +397,8 @@ class EditorCanvasView(context: Context) : View(context) {
                 isMosaic = ann.isMosaic,
                 color = ann.color,
                 radiusNorm = ann.radiusNorm,
-                points = ann.points.mapTo(ArrayList(ann.points.size)) { PointF(it.x, it.y) }
+                points = ann.points.mapTo(ArrayList(ann.points.size)) { PointF(it.x, it.y) },
+                isHighlighter = ann.isHighlighter
             )
             is ArrowStroke -> ArrowStroke(
                 startNorm = PointF(ann.startNorm.x, ann.startNorm.y),
@@ -388,21 +416,47 @@ class EditorCanvasView(context: Context) : View(context) {
     }
 
     companion object {
+        private const val HIGHLIGHTER_ALPHA = 0x66
+
         private fun drawPenStroke(canvas: Canvas, s: EditorStroke, target: RectF, penPaint: Paint) {
             if (s.points.isEmpty()) return
-            penPaint.color = s.color
+            penPaint.color = if (s.isHighlighter) {
+                (s.color and 0x00FFFFFF) or (HIGHLIGHTER_ALPHA shl 24)
+            } else {
+                s.color
+            }
             penPaint.strokeWidth = (s.radiusNorm * target.width()).coerceAtLeast(4f)
             if (s.points.size == 1) {
                 val p = s.points[0]
                 canvas.drawPoint(target.left + p.x * target.width(), target.top + p.y * target.height(), penPaint)
                 return
             }
-            val path = Path()
-            path.moveTo(target.left + s.points[0].x * target.width(), target.top + s.points[0].y * target.height())
-            for (i in 1 until s.points.size) {
-                val p = s.points[i]
-                path.lineTo(target.left + p.x * target.width(), target.top + p.y * target.height())
+            if (s.points.size == 2) {
+                val p0 = s.points[0]
+                val p1 = s.points[1]
+                canvas.drawLine(
+                    target.left + p0.x * target.width(),
+                    target.top + p0.y * target.height(),
+                    target.left + p1.x * target.width(),
+                    target.top + p1.y * target.height(),
+                    penPaint
+                )
+                return
             }
+            val path = Path()
+            var prevX = target.left + s.points[0].x * target.width()
+            var prevY = target.top + s.points[0].y * target.height()
+            path.moveTo(prevX, prevY)
+            for (i in 1 until s.points.size) {
+                val curX = target.left + s.points[i].x * target.width()
+                val curY = target.top + s.points[i].y * target.height()
+                val midX = (prevX + curX) / 2f
+                val midY = (prevY + curY) / 2f
+                path.quadTo(prevX, prevY, midX, midY)
+                prevX = curX
+                prevY = curY
+            }
+            path.lineTo(prevX, prevY)
             canvas.drawPath(path, penPaint)
         }
 
@@ -581,18 +635,32 @@ class EditorCanvasView(context: Context) : View(context) {
             return false
         }
 
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && !imgRect.contains(event.x, event.y)) {
+            return false
+        }
+
         when (brushMode) {
             BrushMode.MOSAIC, BrushMode.PEN -> {
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        val isMos = brushMode == BrushMode.MOSAIC
+                        val isHi = !isMos && isHighlighterMode
+                        val radius = when {
+                            isMos -> 0.045f
+                            isHi -> (penWidthNorm * 2.2f).coerceAtMost(0.08f)
+                            else -> penWidthNorm
+                        }
                         val stroke = EditorStroke(
-                            isMosaic = brushMode == BrushMode.MOSAIC,
+                            isMosaic = isMos,
                             color = penColor,
-                            radiusNorm = if (brushMode == BrushMode.MOSAIC) 0.045f else 0.012f
+                            radiusNorm = radius,
+                            isHighlighter = isHi
                         )
                         stroke.points.add(PointF(nx, ny))
                         annotations.add(stroke)
+                        redoStack.clear()
                         activeStroke = stroke
+                        onAnnotationsChanged?.invoke()
                         invalidate()
                     }
                     MotionEvent.ACTION_MOVE -> {
@@ -605,9 +673,16 @@ class EditorCanvasView(context: Context) : View(context) {
             BrushMode.ARROW -> {
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
-                        val arrow = ArrowStroke(PointF(nx, ny), PointF(nx, ny), penColor)
+                        val arrow = ArrowStroke(
+                            startNorm = PointF(nx, ny),
+                            endNorm = PointF(nx, ny),
+                            color = penColor,
+                            widthNorm = (penWidthNorm * 0.75f).coerceIn(0.004f, 0.025f)
+                        )
                         annotations.add(arrow)
+                        redoStack.clear()
                         activeArrow = arrow
+                        onAnnotationsChanged?.invoke()
                         invalidate()
                     }
                     MotionEvent.ACTION_MOVE -> {
@@ -645,6 +720,12 @@ class EditorCanvasView(context: Context) : View(context) {
 }
 
 class EditorActivity : Activity() {
+    private data class ToolChip(
+        val container: LinearLayout,
+        val icon: ImageView,
+        val label: TextView
+    )
+
     private var sourceUri: Uri? = null
     private var originalBitmap: Bitmap? = null
     private var workingBitmap: Bitmap? = null
@@ -661,13 +742,30 @@ class EditorActivity : Activity() {
     private var saturation = 1f
     private var warmth = 0f
 
-    private lateinit var btnBlur: TextView
-    private lateinit var btnDraw: TextView
-    private lateinit var btnArrow: TextView
-    private lateinit var btnText: TextView
-    private lateinit var btnCrop: TextView
+    private lateinit var chipAdjust: ToolChip
+    private lateinit var chipCrop: ToolChip
+    private lateinit var chipBlur: ToolChip
+    private lateinit var chipDraw: ToolChip
+    private lateinit var chipArrow: ToolChip
+    private lateinit var chipText: ToolChip
+    private lateinit var chipUndo: ToolChip
+    private lateinit var chipRedo: ToolChip
+
     private lateinit var cropPanel: LinearLayout
     private lateinit var slidersPanel: LinearLayout
+    private lateinit var markupPanel: LinearLayout
+    private lateinit var btnPenMode: LinearLayout
+    private lateinit var btnPenIcon: ImageView
+    private lateinit var btnPenLabel: TextView
+    private lateinit var btnHighlighterMode: LinearLayout
+    private lateinit var btnHighlighterIcon: ImageView
+    private lateinit var btnHighlighterLabel: TextView
+    private lateinit var btnMarkupUndo: ImageView
+    private lateinit var btnMarkupClear: TextView
+    private lateinit var strokePreviewDot: View
+    private lateinit var seekStrokeWidth: SeekBar
+    private val swatchViews = mutableListOf<Pair<Int, View>>()
+
     private lateinit var seekStraighten: SeekBar
     private lateinit var straightenLabel: TextView
     private lateinit var seekBright: SeekBar
@@ -675,13 +773,71 @@ class EditorActivity : Activity() {
     private lateinit var seekSat: SeekBar
     private lateinit var seekWarmth: SeekBar
 
-    private val penColors = listOf(
-        Color.parseColor("#E53935"),
-        Color.parseColor("#0B5D4B"),
-        Color.parseColor("#D4AF37"),
-        Color.WHITE
+    private val paletteColors = listOf(
+        Color.WHITE to "White",
+        Color.parseColor("#111111") to "Black",
+        Color.parseColor("#E53935") to "Red",
+        Color.parseColor("#D4AF37") to "Gold",
+        Color.parseColor("#1E8A70") to "Emerald",
+        Color.parseColor("#1E88E5") to "Blue",
+        Color.parseColor("#FB8C00") to "Orange",
+        Color.parseColor("#8E24AA") to "Purple"
     )
-    private var penColorIdx = 0
+
+    companion object {
+        private const val SURFACE_DARK = 0xFF121A17.toInt()
+        private const val SURFACE_TONAL = 0xFF1C2B27.toInt()
+        private const val ACTIVE_FILL = 0x441E8A70
+        private const val GOLD_ACCENT = 0xFFD4AF37.toInt()
+        private const val EMERALD_ACCENT = 0xFF1E8A70.toInt()
+        private const val BORDER_SUBTLE = 0xFF2A3632.toInt()
+        private const val RIPPLE_LIGHT = 0x33FFFFFF
+    }
+
+    private fun darkCircleRipple(): Drawable {
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.WHITE)
+        }
+        return RippleDrawable(ColorStateList.valueOf(RIPPLE_LIGHT), null, mask)
+    }
+
+    private fun toolChipBg(active: Boolean): Drawable {
+        val r = SahlUi.dpf(this, 14f)
+        val content = GradientDrawable().apply {
+            cornerRadius = r
+            if (active) {
+                setColor(ACTIVE_FILL)
+                setStroke(SahlUi.dp(this@EditorActivity, 1.2f).coerceAtLeast(1), GOLD_ACCENT)
+            } else {
+                setColor(Color.TRANSPARENT)
+            }
+        }
+        val mask = GradientDrawable().apply {
+            cornerRadius = r
+            setColor(Color.WHITE)
+        }
+        return RippleDrawable(ColorStateList.valueOf(RIPPLE_LIGHT), content, mask)
+    }
+
+    private fun modePillBg(active: Boolean): Drawable {
+        val r = SahlUi.dpf(this, 18f)
+        val content = GradientDrawable().apply {
+            cornerRadius = r
+            if (active) {
+                setColor(ACTIVE_FILL)
+                setStroke(SahlUi.dp(this@EditorActivity, 1.2f).coerceAtLeast(1), GOLD_ACCENT)
+            } else {
+                setColor(SURFACE_TONAL)
+                setStroke(SahlUi.dp(this@EditorActivity, 1f).coerceAtLeast(1), BORDER_SUBTLE)
+            }
+        }
+        val mask = GradientDrawable().apply {
+            cornerRadius = r
+            setColor(Color.WHITE)
+        }
+        return RippleDrawable(ColorStateList.valueOf(RIPPLE_LIGHT), content, mask)
+    }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -696,6 +852,7 @@ class EditorActivity : Activity() {
 
         val dp = resources.displayMetrics.density
         val accent = SahlUi.emerald(this)
+        val goldTint = ColorStateList.valueOf(GOLD_ACCENT)
 
         val outerRoot = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -704,19 +861,30 @@ class EditorActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
         }
-        SahlCore.applySafeInsets(root, includeIme = true)
 
         // Top Bar
+        val topPadH = SahlUi.dp(this, 12f)
+        val topPadV = SahlUi.dp(this, 10f)
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), (10 * dp).toInt())
+            setBackgroundColor(Color.BLACK)
+            setPadding(topPadH, topPadV, topPadH, topPadV)
         }
-        topBar.addView(TextView(this).apply {
-            text = "✕"
-            textSize = 20f
-            setTextColor(Color.WHITE)
-            setPadding((8 * dp).toInt(), (4 * dp).toInt(), (16 * dp).toInt(), (4 * dp).toInt())
+        val closeSz = SahlUi.dp(this, 40f)
+        val closePad = SahlUi.dp(this, 8f)
+        topBar.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_close)
+            setColorFilter(Color.WHITE)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            contentDescription = getString(R.string.back_cd)
+            background = darkCircleRipple()
+            setPadding(closePad, closePad, closePad, closePad)
+            layoutParams = LinearLayout.LayoutParams(closeSz, closeSz).apply {
+                marginEnd = SahlUi.dp(this@EditorActivity, 8f)
+            }
+            isClickable = true
+            isFocusable = true
             setOnClickListener { if (!isBusy) finish() }
         })
         topBar.addView(TextView(this).apply {
@@ -724,14 +892,51 @@ class EditorActivity : Activity() {
             textSize = 18f
             SahlUi.applyFont(this, bold = true)
             setTextColor(Color.WHITE)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         })
-        val btnCompare = TextView(this).apply {
-            text = "👁 ${getString(R.string.editor_compare)}"
-            textSize = 12.5f
-            SahlUi.applyFont(this, bold = true)
-            setTextColor(Color.WHITE)
-            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+
+        // Hold-to-Compare vector pill
+        val btnCompare = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            contentDescription = getString(R.string.editor_compare)
+            background = SahlUi.ripplePill(
+                this@EditorActivity,
+                fillColor = SURFACE_TONAL,
+                strokeColor = BORDER_SUBTLE,
+                radiusDp = 18f,
+                rippleColor = RIPPLE_LIGHT
+            )
+            setPadding(
+                SahlUi.dp(this@EditorActivity, 10f),
+                SahlUi.dp(this@EditorActivity, 7f),
+                SahlUi.dp(this@EditorActivity, 12f),
+                SahlUi.dp(this@EditorActivity, 7f)
+            )
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                marginEnd = SahlUi.dp(this@EditorActivity, 8f)
+            }
+            addView(ImageView(this@EditorActivity).apply {
+                setImageResource(R.drawable.ic_compare)
+                setColorFilter(Color.WHITE)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    SahlUi.dp(this@EditorActivity, 18f),
+                    SahlUi.dp(this@EditorActivity, 18f)
+                ).apply {
+                    marginEnd = SahlUi.dp(this@EditorActivity, 5f)
+                }
+            })
+            addView(TextView(this@EditorActivity).apply {
+                text = getString(R.string.editor_compare)
+                textSize = 12.5f
+                SahlUi.applyFont(this, bold = true)
+                setTextColor(Color.WHITE)
+            })
+            isClickable = true
+            isFocusable = true
             setOnTouchListener { _, event ->
                 if (isBusy) return@setOnTouchListener false
                 when (event.actionMasked) {
@@ -758,10 +963,12 @@ class EditorActivity : Activity() {
         // Canvas Container with Original Badge
         val canvasContainer = FrameLayout(this)
         canvasView = EditorCanvasView(this).apply {
+            penColor = paletteColors[2].first // Default Red
             onCompareChanged = { showing ->
                 originalBadge.visibility = if (showing) View.VISIBLE else View.GONE
             }
             onRequestTextCallout = { pos -> if (!isBusy) promptTextCallout(pos) }
+            onAnnotationsChanged = { refreshBrushButtons() }
         }
         originalBadge = TextView(this).apply {
             visibility = View.GONE
@@ -782,76 +989,132 @@ class EditorActivity : Activity() {
         })
         root.addView(canvasContainer, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        // Quick Tools Row
+        // Bottom Deck (Tools Bar + Context Panel) with proper navigationBars/displayCutout insets
+        val bottomDeck = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(SURFACE_DARK)
+        }
+
+        // Quick Tools Row inside HorizontalScrollView
         val toolsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding((6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt())
+            setPadding(
+                SahlUi.dp(this@EditorActivity, 10f),
+                SahlUi.dp(this@EditorActivity, 8f),
+                SahlUi.dp(this@EditorActivity, 10f),
+                SahlUi.dp(this@EditorActivity, 6f)
+            )
         }
-        fun toolBtn(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
-            text = label
-            textSize = 12f
-            SahlUi.applyFont(this, bold = true)
-            setTextColor(Color.WHITE)
-            setPadding((9 * dp).toInt(), (8 * dp).toInt(), (9 * dp).toInt(), (8 * dp).toInt())
-            setOnClickListener { if (!isBusy) onClick() }
+        val toolIconSz = SahlUi.dp(this, 22f)
+        val toolMinW = SahlUi.dp(this, 60f)
+        fun createToolChip(iconRes: Int, labelText: String, onClick: () -> Unit): ToolChip {
+            val iv = ImageView(this).apply {
+                setImageResource(iconRes)
+                setColorFilter(Color.WHITE)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(toolIconSz, toolIconSz)
+            }
+            val tv = TextView(this).apply {
+                text = labelText
+                textSize = 11f
+                SahlUi.applyFont(this, bold = true)
+                setTextColor(Color.WHITE)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                    topMargin = SahlUi.dp(this@EditorActivity, 4f)
+                }
+            }
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                minimumWidth = toolMinW
+                contentDescription = labelText
+                background = toolChipBg(false)
+                setPadding(
+                    SahlUi.dp(this@EditorActivity, 10f),
+                    SahlUi.dp(this@EditorActivity, 7f),
+                    SahlUi.dp(this@EditorActivity, 10f),
+                    SahlUi.dp(this@EditorActivity, 7f)
+                )
+                layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                    marginEnd = SahlUi.dp(this@EditorActivity, 4f)
+                }
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { if (!isBusy) onClick() }
+                addView(iv)
+                addView(tv)
+            }
+            return ToolChip(box, iv, tv)
         }
-        toolsRow.addView(toolBtn("✨ ${getString(R.string.editor_auto)}") { applyAutoEnhance() })
-        toolsRow.addView(toolBtn("↻") { confirmIfAnnotations { transformBitmap(90f, false) } })
-        toolsRow.addView(toolBtn("⇄") { confirmIfAnnotations { transformBitmap(0f, true) } })
-        btnCrop = toolBtn("✂ ${getString(R.string.editor_crop)}") { toggleCropMode() }
-        btnBlur = toolBtn("▦ ${getString(R.string.editor_blur)}") {
+
+        chipAdjust = createToolChip(R.drawable.ic_sliders, getString(R.string.editor_adjust)) {
+            switchToAdjustMode()
+        }
+        val chipAuto = createToolChip(R.drawable.ic_auto, getString(R.string.editor_auto)) {
+            applyAutoEnhance()
+        }
+        val chipRotate = createToolChip(R.drawable.ic_rotate, getString(R.string.editor_rotate)) {
+            confirmIfAnnotations { transformBitmap(90f, false) }
+        }
+        val chipFlip = createToolChip(R.drawable.ic_flip, getString(R.string.editor_flip)) {
+            confirmIfAnnotations { transformBitmap(0f, true) }
+        }
+        chipCrop = createToolChip(R.drawable.ic_crop, getString(R.string.editor_crop)) {
+            toggleCropMode()
+        }
+        chipBlur = createToolChip(R.drawable.ic_blur, getString(R.string.editor_blur)) {
             exitCropIfNeeded()
             canvasView.brushMode = if (canvasView.brushMode == BrushMode.MOSAIC) BrushMode.NONE else BrushMode.MOSAIC
-            refreshBrushButtons()
+            syncPanelsAndButtons()
         }
-        btnDraw = toolBtn(getString(R.string.editor_draw)) {
+        chipDraw = createToolChip(R.drawable.ic_pen, getString(R.string.editor_draw)) {
             exitCropIfNeeded()
-            if (canvasView.brushMode == BrushMode.PEN) {
-                penColorIdx = (penColorIdx + 1) % penColors.size
-                if (penColorIdx == 0) canvasView.brushMode = BrushMode.NONE
-                else canvasView.penColor = penColors[penColorIdx]
-            } else {
-                penColorIdx = 0
-                canvasView.penColor = penColors[0]
-                canvasView.brushMode = BrushMode.PEN
-            }
-            refreshBrushButtons()
+            canvasView.brushMode = if (canvasView.brushMode == BrushMode.PEN) BrushMode.NONE else BrushMode.PEN
+            syncPanelsAndButtons()
         }
-        btnArrow = toolBtn("➔ ${getString(R.string.editor_arrow)}") {
+        chipArrow = createToolChip(R.drawable.ic_arrow, getString(R.string.editor_arrow)) {
             exitCropIfNeeded()
-            if (canvasView.brushMode == BrushMode.ARROW) {
-                penColorIdx = (penColorIdx + 1) % penColors.size
-                if (penColorIdx == 0) canvasView.brushMode = BrushMode.NONE
-                else canvasView.penColor = penColors[penColorIdx]
-            } else {
-                canvasView.penColor = penColors[penColorIdx]
-                canvasView.brushMode = BrushMode.ARROW
-            }
-            refreshBrushButtons()
+            canvasView.brushMode = if (canvasView.brushMode == BrushMode.ARROW) BrushMode.NONE else BrushMode.ARROW
+            syncPanelsAndButtons()
         }
-        btnText = toolBtn("T ${getString(R.string.editor_text)}") {
+        chipText = createToolChip(R.drawable.ic_text, getString(R.string.editor_text)) {
             exitCropIfNeeded()
             canvasView.brushMode = if (canvasView.brushMode == BrushMode.TEXT) BrushMode.NONE else BrushMode.TEXT
-            refreshBrushButtons()
+            syncPanelsAndButtons()
         }
-        toolsRow.addView(btnCrop)
-        toolsRow.addView(btnBlur)
-        toolsRow.addView(btnDraw)
-        toolsRow.addView(btnArrow)
-        toolsRow.addView(btnText)
-        toolsRow.addView(toolBtn("↶") { canvasView.undo() })
-        root.addView(HorizontalScrollView(this).apply {
+        chipUndo = createToolChip(R.drawable.ic_undo, getString(R.string.editor_undo)) {
+            canvasView.undo()
+        }
+        chipRedo = createToolChip(R.drawable.ic_redo, getString(R.string.editor_redo)) {
+            canvasView.redo()
+        }
+
+        listOf(
+            chipAdjust, chipAuto, chipRotate, chipFlip, chipCrop,
+            chipBlur, chipDraw, chipArrow, chipText, chipUndo, chipRedo
+        ).forEach { toolsRow.addView(it.container) }
+
+        bottomDeck.addView(HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
+            clipToPadding = false
             addView(toolsRow)
+        })
+
+        // Subtle divider between tools bar and context panel
+        bottomDeck.addView(View(this).apply {
+            setBackgroundColor(BORDER_SUBTLE)
+            layoutParams = LinearLayout.LayoutParams(-1, SahlUi.dp(this@EditorActivity, 1f).coerceAtLeast(1))
         })
 
         // Interactive Crop + Straighten Panel (hidden until Crop is tapped)
         cropPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#121A17"))
-            setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (14 * dp).toInt())
+            setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
         }
         val aspectRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -891,6 +1154,8 @@ class EditorActivity : Activity() {
         seekStraighten = SeekBar(this).apply {
             max = 90
             progress = 45
+            thumbTintList = goldTint
+            progressTintList = goldTint
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
@@ -923,13 +1188,213 @@ class EditorActivity : Activity() {
             confirmIfAnnotations { applyInteractiveCrop() }
         })
         cropPanel.addView(cropActions)
-        root.addView(cropPanel)
+        bottomDeck.addView(cropPanel)
+
+        // Pen & Markup Controls Panel (shown when Pen, Arrow, or Text is active)
+        markupPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(
+                SahlUi.dp(this@EditorActivity, 14f),
+                SahlUi.dp(this@EditorActivity, 10f),
+                SahlUi.dp(this@EditorActivity, 14f),
+                SahlUi.dp(this@EditorActivity, 12f)
+            )
+        }
+
+        // Markup Row 1: Pen / Highlighter toggle + Undo / Clear / Adjust
+        val markupHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, SahlUi.dp(this@EditorActivity, 10f))
+        }
+        fun modePill(iconRes: Int, textStr: String, onClick: () -> Unit): Triple<LinearLayout, ImageView, TextView> {
+            val iv = ImageView(this).apply {
+                setImageResource(iconRes)
+                setColorFilter(Color.WHITE)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    SahlUi.dp(this@EditorActivity, 16f),
+                    SahlUi.dp(this@EditorActivity, 16f)
+                ).apply {
+                    marginEnd = SahlUi.dp(this@EditorActivity, 5f)
+                }
+            }
+            val tv = TextView(this).apply {
+                text = textStr
+                textSize = 12f
+                SahlUi.applyFont(this, bold = true)
+                setTextColor(Color.WHITE)
+            }
+            val pill = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                contentDescription = textStr
+                background = modePillBg(false)
+                setPadding(
+                    SahlUi.dp(this@EditorActivity, 10f),
+                    SahlUi.dp(this@EditorActivity, 6f),
+                    SahlUi.dp(this@EditorActivity, 12f),
+                    SahlUi.dp(this@EditorActivity, 6f)
+                )
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { if (!isBusy) onClick() }
+                addView(iv)
+                addView(tv)
+            }
+            return Triple(pill, iv, tv)
+        }
+
+        val (penPill, penIv, penTv) = modePill(R.drawable.ic_pen, getString(R.string.editor_pen)) {
+            canvasView.isHighlighterMode = false
+            canvasView.brushMode = BrushMode.PEN
+            syncPanelsAndButtons()
+        }
+        btnPenMode = penPill
+        btnPenIcon = penIv
+        btnPenLabel = penTv
+        btnPenMode.layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+            marginEnd = SahlUi.dp(this@EditorActivity, 6f)
+        }
+
+        val (hiPill, hiIv, hiTv) = modePill(R.drawable.ic_highlighter, getString(R.string.editor_highlighter)) {
+            canvasView.isHighlighterMode = true
+            canvasView.brushMode = BrushMode.PEN
+            syncPanelsAndButtons()
+        }
+        btnHighlighterMode = hiPill
+        btnHighlighterIcon = hiIv
+        btnHighlighterLabel = hiTv
+
+        markupHeaderRow.addView(btnPenMode)
+        markupHeaderRow.addView(btnHighlighterMode)
+        markupHeaderRow.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
+
+        btnMarkupUndo = ImageView(this).apply {
+            setImageResource(R.drawable.ic_undo)
+            setColorFilter(Color.WHITE)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            contentDescription = getString(R.string.editor_undo)
+            background = darkCircleRipple()
+            val p = SahlUi.dp(this@EditorActivity, 6f)
+            setPadding(p, p, p, p)
+            val sz = SahlUi.dp(this@EditorActivity, 34f)
+            layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+                marginEnd = SahlUi.dp(this@EditorActivity, 6f)
+            }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { if (!isBusy) canvasView.undo() }
+        }
+        markupHeaderRow.addView(btnMarkupUndo)
+
+        btnMarkupClear = TextView(this).apply {
+            text = getString(R.string.editor_clear)
+            textSize = 12f
+            SahlUi.applyFont(this, bold = true)
+            setTextColor(Color.WHITE)
+            background = modePillBg(false)
+            setPadding(
+                SahlUi.dp(this@EditorActivity, 10f),
+                SahlUi.dp(this@EditorActivity, 6f),
+                SahlUi.dp(this@EditorActivity, 10f),
+                SahlUi.dp(this@EditorActivity, 6f)
+            )
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                marginEnd = SahlUi.dp(this@EditorActivity, 6f)
+            }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { if (!isBusy) canvasView.clearAnnotations() }
+        }
+        markupHeaderRow.addView(btnMarkupClear)
+
+        val (adjReturnPill, _, _) = modePill(R.drawable.ic_sliders, getString(R.string.editor_adjust)) {
+            switchToAdjustMode()
+        }
+        markupHeaderRow.addView(adjReturnPill)
+        markupPanel.addView(markupHeaderRow)
+
+        // Markup Row 2: 8-color circular swatch palette
+        val paletteRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, SahlUi.dp(this@EditorActivity, 2f), 0, SahlUi.dp(this@EditorActivity, 10f))
+        }
+        val swatchSize = SahlUi.dp(this, 32f)
+        val swatchGap = SahlUi.dp(this, 10f)
+        paletteColors.forEachIndexed { idx, (colorInt, colorName) ->
+            val swatch = View(this).apply {
+                contentDescription = colorName
+                layoutParams = LinearLayout.LayoutParams(swatchSize, swatchSize).apply {
+                    if (idx < paletteColors.lastIndex) marginEnd = swatchGap
+                }
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    canvasView.penColor = colorInt
+                    refreshPaletteAndStrokePreview()
+                    refreshBrushButtons()
+                }
+            }
+            swatchViews.add(colorInt to swatch)
+            paletteRow.addView(swatch)
+        }
+        markupPanel.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(paletteRow)
+        })
+
+        // Markup Row 3: Stroke Width SeekBar + live preview dot
+        val strokeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        strokeRow.addView(TextView(this).apply {
+            text = getString(R.string.editor_stroke_size)
+            textSize = 12f
+            SahlUi.applyFont(this, bold = true)
+            setTextColor(Color.LTGRAY)
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                marginEnd = SahlUi.dp(this@EditorActivity, 10f)
+            }
+        })
+        val dotContainer = FrameLayout(this).apply {
+            val boxSz = SahlUi.dp(this@EditorActivity, 28f)
+            layoutParams = LinearLayout.LayoutParams(boxSz, boxSz).apply {
+                marginEnd = SahlUi.dp(this@EditorActivity, 8f)
+            }
+        }
+        strokePreviewDot = View(this)
+        dotContainer.addView(strokePreviewDot, FrameLayout.LayoutParams(SahlUi.dp(this, 12f), SahlUi.dp(this, 12f), Gravity.CENTER))
+        strokeRow.addView(dotContainer)
+
+        seekStrokeWidth = SeekBar(this).apply {
+            max = 100
+            progress = 30
+            thumbTintList = goldTint
+            progressTintList = goldTint
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    canvasView.penWidthNorm = 0.004f + (p / 100f) * 0.028f
+                    refreshPaletteAndStrokePreview()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        strokeRow.addView(seekStrokeWidth)
+        markupPanel.addView(strokeRow)
+        bottomDeck.addView(markupPanel)
 
         // Color Sliders Panel
         slidersPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#121A17"))
-            setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt())
+            setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (12 * dp).toInt())
         }
 
         fun sliderRow(label: String, max: Int, initial: Int, onChange: (Int) -> Unit): SeekBar {
@@ -948,6 +1413,8 @@ class EditorActivity : Activity() {
             val sb = SeekBar(this).apply {
                 this.max = max
                 progress = initial
+                thumbTintList = goldTint
+                progressTintList = goldTint
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     override fun onProgressChanged(seekBar: SeekBar?, p: Int, fromUser: Boolean) {
@@ -967,7 +1434,27 @@ class EditorActivity : Activity() {
         seekContrast = sliderRow(getString(R.string.editor_contrast), 100, 50) { p -> contrast = 0.6f + (p / 100f) * 0.8f }
         seekSat = sliderRow(getString(R.string.editor_saturation), 100, 50) { p -> saturation = p / 50f }
         seekWarmth = sliderRow(getString(R.string.editor_warmth), 100, 50) { p -> warmth = (p - 50) / 160f }
-        root.addView(slidersPanel)
+        bottomDeck.addView(slidersPanel)
+
+        root.addView(bottomDeck)
+
+        // Proper statusBars/displayCutout top insets and navigationBars/displayCutout bottom insets
+        outerRoot.setOnApplyWindowInsetsListener { _, insets ->
+            val topIns = insets.getInsets(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout())
+            val navIns = insets.getInsets(
+                WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime()
+            )
+            val sideLeft = maxOf(topIns.left, navIns.left)
+            val sideRight = maxOf(topIns.right, navIns.right)
+            topBar.setPadding(
+                topPadH + sideLeft,
+                topPadV + topIns.top,
+                topPadH + sideRight,
+                topPadV
+            )
+            bottomDeck.setPadding(sideLeft, 0, sideRight, navIns.bottom)
+            insets
+        }
 
         outerRoot.addView(root, FrameLayout.LayoutParams(-1, -1))
 
@@ -1004,6 +1491,8 @@ class EditorActivity : Activity() {
         outerRoot.addView(busyOverlay, FrameLayout.LayoutParams(-1, -1))
 
         setContentView(outerRoot)
+        outerRoot.requestApplyInsets()
+        syncPanelsAndButtons()
         loadBitmap()
     }
 
@@ -1035,26 +1524,79 @@ class EditorActivity : Activity() {
         )
     }
 
+    private fun switchToAdjustMode() {
+        canvasView.isCropMode = false
+        canvasView.brushMode = BrushMode.NONE
+        syncPanelsAndButtons()
+    }
+
     private fun toggleCropMode() {
         val entering = !canvasView.isCropMode
         canvasView.isCropMode = entering
         if (entering) {
             canvasView.brushMode = BrushMode.NONE
             canvasView.resetCropRect(null)
-            cropPanel.visibility = View.VISIBLE
-            slidersPanel.visibility = View.GONE
-        } else {
-            cropPanel.visibility = View.GONE
-            slidersPanel.visibility = View.VISIBLE
         }
-        refreshBrushButtons()
+        syncPanelsAndButtons()
     }
 
     private fun exitCropIfNeeded() {
         if (canvasView.isCropMode) {
             canvasView.isCropMode = false
-            cropPanel.visibility = View.GONE
-            slidersPanel.visibility = View.VISIBLE
+            syncPanelsAndButtons()
+        }
+    }
+
+    private fun isMarkupBrushActive(): Boolean =
+        canvasView.brushMode == BrushMode.PEN ||
+            canvasView.brushMode == BrushMode.ARROW ||
+            canvasView.brushMode == BrushMode.TEXT
+
+    private fun syncPanelsAndButtons() {
+        cropPanel.visibility = if (canvasView.isCropMode) View.VISIBLE else View.GONE
+        val showMarkup = !canvasView.isCropMode && isMarkupBrushActive()
+        markupPanel.visibility = if (showMarkup) View.VISIBLE else View.GONE
+        slidersPanel.visibility = if (!canvasView.isCropMode && !showMarkup) View.VISIBLE else View.GONE
+        refreshPaletteAndStrokePreview()
+        refreshBrushButtons()
+    }
+
+    private fun refreshPaletteAndStrokePreview() {
+        val selectedColor = canvasView.penColor
+        val ringWidth = SahlUi.dp(this, 2.5f).coerceAtLeast(2)
+        val idleBorder = SahlUi.dp(this, 1f).coerceAtLeast(1)
+        for ((colorInt, view) in swatchViews) {
+            val isSelected = colorInt == selectedColor
+            val ringColor = if (isSelected) {
+                if (colorInt == GOLD_ACCENT) Color.WHITE else GOLD_ACCENT
+            } else {
+                0x55FFFFFF
+            }
+            view.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(colorInt)
+                setStroke(if (isSelected) ringWidth else idleBorder, ringColor)
+            }
+            view.scaleX = if (isSelected) 1.14f else 1f
+            view.scaleY = if (isSelected) 1.14f else 1f
+        }
+
+        val normFactor = ((canvasView.penWidthNorm - 0.004f) / 0.028f).coerceIn(0f, 1f)
+        val baseDp = 6f + normFactor * 18f
+        val dotPx = SahlUi.dp(this, if (canvasView.isHighlighterMode) (baseDp * 1.25f).coerceAtMost(26f) else baseDp)
+        val lp = strokePreviewDot.layoutParams
+        lp.width = dotPx
+        lp.height = dotPx
+        strokePreviewDot.layoutParams = lp
+        val previewColor = if (canvasView.isHighlighterMode) {
+            (selectedColor and 0x00FFFFFF) or (0x88 shl 24)
+        } else {
+            selectedColor
+        }
+        strokePreviewDot.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(previewColor)
+            setStroke(idleBorder, 0x66FFFFFF)
         }
     }
 
@@ -1145,13 +1687,37 @@ class EditorActivity : Activity() {
         )
     }
 
+    private fun styleToolChip(chip: ToolChip, active: Boolean, activeTint: Int = GOLD_ACCENT) {
+        chip.container.background = toolChipBg(active)
+        val tint = if (active) activeTint else Color.WHITE
+        chip.icon.setColorFilter(tint)
+        chip.label.setTextColor(tint)
+    }
+
     private fun refreshBrushButtons() {
-        val accent = SahlUi.gold(this)
-        btnCrop.setTextColor(if (canvasView.isCropMode) accent else Color.WHITE)
-        btnBlur.setTextColor(if (canvasView.brushMode == BrushMode.MOSAIC) accent else Color.WHITE)
-        btnDraw.setTextColor(if (canvasView.brushMode == BrushMode.PEN) canvasView.penColor else Color.WHITE)
-        btnArrow.setTextColor(if (canvasView.brushMode == BrushMode.ARROW) canvasView.penColor else Color.WHITE)
-        btnText.setTextColor(if (canvasView.brushMode == BrushMode.TEXT) accent else Color.WHITE)
+        val isAdjustActive = !canvasView.isCropMode && canvasView.brushMode == BrushMode.NONE
+        styleToolChip(chipAdjust, isAdjustActive, GOLD_ACCENT)
+        styleToolChip(chipCrop, canvasView.isCropMode, GOLD_ACCENT)
+        styleToolChip(chipBlur, canvasView.brushMode == BrushMode.MOSAIC, GOLD_ACCENT)
+        styleToolChip(chipDraw, canvasView.brushMode == BrushMode.PEN, GOLD_ACCENT)
+        styleToolChip(chipArrow, canvasView.brushMode == BrushMode.ARROW, GOLD_ACCENT)
+        styleToolChip(chipText, canvasView.brushMode == BrushMode.TEXT, GOLD_ACCENT)
+
+        val undoAlpha = if (canvasView.canUndo()) 1f else 0.4f
+        val redoAlpha = if (canvasView.canRedo()) 1f else 0.4f
+        chipUndo.container.alpha = undoAlpha
+        chipRedo.container.alpha = redoAlpha
+        btnMarkupUndo.alpha = undoAlpha
+        btnMarkupClear.alpha = undoAlpha
+
+        val penSelected = canvasView.brushMode == BrushMode.PEN && !canvasView.isHighlighterMode
+        val hiSelected = canvasView.brushMode == BrushMode.PEN && canvasView.isHighlighterMode
+        btnPenMode.background = modePillBg(penSelected)
+        btnPenIcon.setColorFilter(if (penSelected) GOLD_ACCENT else Color.WHITE)
+        btnPenLabel.setTextColor(if (penSelected) GOLD_ACCENT else Color.WHITE)
+        btnHighlighterMode.background = modePillBg(hiSelected)
+        btnHighlighterIcon.setColorFilter(if (hiSelected) GOLD_ACCENT else Color.WHITE)
+        btnHighlighterLabel.setTextColor(if (hiSelected) GOLD_ACCENT else Color.WHITE)
     }
 
     private fun loadBitmap() {

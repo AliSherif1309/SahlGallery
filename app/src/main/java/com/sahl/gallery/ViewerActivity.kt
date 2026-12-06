@@ -1,13 +1,17 @@
 package com.sahl.gallery
 
 import android.annotation.SuppressLint
-import android.app.AlertDialog
+import android.app.Dialog
 import android.app.WallpaperManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -22,13 +26,17 @@ import android.text.TextUtils
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
-import android.widget.Button
+import android.view.Window
+import android.view.WindowInsets
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -39,7 +47,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
 class ViewerActivity : ComponentActivity() {
     companion object {
@@ -58,6 +70,7 @@ class ViewerActivity : ComponentActivity() {
 
     private var items: MutableList<MediaItem> = mutableListOf()
     private var favorites: MutableSet<Long> = mutableSetOf()
+    private lateinit var backdropView: View
     private lateinit var pager: ViewPager2
     private lateinit var topBar: LinearLayout
     private lateinit var bottomBar: LinearLayout
@@ -77,6 +90,7 @@ class ViewerActivity : ComponentActivity() {
     private val viewerExecutor = Executors.newFixedThreadPool(2)
     private val activeVideoViews = HashMap<String, VideoView>()
     private val activePlayButtons = HashMap<String, TextView>()
+    private val activeZoomViews = HashMap<String, ZoomImageView>()
 
     private val trashLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
@@ -99,6 +113,7 @@ class ViewerActivity : ComponentActivity() {
                     try { vv.stopPlayback() } catch (_: Exception) { }
                 }
                 activePlayButtons.remove(removed.uriString)
+                activeZoomViews.remove(removed.uriString)
                 if (items.isEmpty()) {
                     setResult(RESULT_OK)
                     finish()
@@ -218,9 +233,162 @@ class ViewerActivity : ComponentActivity() {
         }
     }
 
+    private fun isCurrentPageZoomed(): Boolean {
+        val key = currentItem()?.uriString ?: return false
+        return activeZoomViews[key]?.isZoomed() == true
+    }
+
+    private fun finishWithoutTransition() {
+        finish()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+        }
+    }
+
+    private inner class SwipeDismissLayout(context: Context) : FrameLayout(context) {
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+        private val dismissDistancePx = SahlUi.dpf(context, 110f)
+        private val dismissVelocityPx = 1200f
+        private var downX = 0f
+        private var downY = 0f
+        private var isDismissDragging = false
+        private var dragCanceled = false
+        private var velocityTracker: VelocityTracker? = null
+
+        private fun isPointInView(v: View, x: Float, y: Float): Boolean {
+            if (v.visibility != View.VISIBLE || v.alpha <= 0.01f) return false
+            return x >= v.left && x <= v.right && y >= v.top && y <= v.bottom
+        }
+
+        private fun recycleVelocityTracker() {
+            velocityTracker?.recycle()
+            velocityTracker = null
+        }
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    isDismissDragging = false
+                    dragCanceled = isPointInView(topBar, ev.x, ev.y) || isPointInView(bottomBar, ev.x, ev.y)
+                    downX = ev.x
+                    downY = ev.y
+                    recycleVelocityTracker()
+                    velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
+                    return false
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (!isDismissDragging && ev.pointerCount > 1) {
+                        dragCanceled = true
+                    }
+                    return false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (isDismissDragging) return true
+                    if (dragCanceled || ev.pointerCount != 1 || isCurrentPageZoomed() || pager.scrollState != ViewPager2.SCROLL_STATE_IDLE) {
+                        return false
+                    }
+                    velocityTracker?.addMovement(ev)
+                    val dx = ev.x - downX
+                    val dy = ev.y - downY
+                    if (abs(dx) > touchSlop && abs(dx) >= abs(dy)) {
+                        dragCanceled = true
+                        return false
+                    }
+                    if (dy > touchSlop && abs(dy) > abs(dx) * 1.3f) {
+                        isDismissDragging = true
+                        pager.isUserInputEnabled = false
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (!isDismissDragging) {
+                        recycleVelocityTracker()
+                    }
+                }
+            }
+            return false
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            if (!isDismissDragging) return super.onTouchEvent(ev)
+            velocityTracker?.addMovement(ev)
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = (ev.y - downY).coerceAtLeast(0f)
+                    val maxDrag = (height * 0.45f).coerceAtLeast(SahlUi.dpf(context, 220f))
+                    val progress = (dy / maxDrag).coerceIn(0f, 1f)
+                    pager.translationY = dy
+                    val scale = 1f - progress * 0.22f
+                    pager.scaleX = scale
+                    pager.scaleY = scale
+                    backdropView.alpha = 1f - progress * 0.85f
+                    if (chromeVisible) {
+                        val hudAlpha = (1f - progress * 2.5f).coerceIn(0f, 1f)
+                        topBar.alpha = hudAlpha
+                        bottomBar.alpha = hudAlpha
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val dy = (ev.y - downY).coerceAtLeast(0f)
+                    velocityTracker?.computeCurrentVelocity(1000)
+                    val vy = velocityTracker?.yVelocity ?: 0f
+                    recycleVelocityTracker()
+                    isDismissDragging = false
+                    pager.isUserInputEnabled = true
+
+                    val shouldDismiss = ev.actionMasked == MotionEvent.ACTION_UP &&
+                        (dy > dismissDistancePx || vy > dismissVelocityPx)
+                    if (shouldDismiss) {
+                        pauseAllVideos()
+                        val targetY = height.toFloat().coerceAtLeast(SahlUi.dpf(context, 480f))
+                        pager.animate()
+                            .translationY(targetY)
+                            .scaleX(0.75f)
+                            .scaleY(0.75f)
+                            .alpha(0f)
+                            .setDuration(180L)
+                            .withEndAction {
+                                if (!isFinishing && !isDestroyed) {
+                                    finishWithoutTransition()
+                                }
+                            }
+                            .start()
+                        backdropView.animate().alpha(0f).setDuration(180L).start()
+                        topBar.animate().alpha(0f).setDuration(120L).start()
+                        bottomBar.animate().alpha(0f).setDuration(120L).start()
+                    } else {
+                        pager.animate()
+                            .translationY(0f)
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .setDuration(200L)
+                            .start()
+                        backdropView.animate().alpha(1f).setDuration(200L).start()
+                        if (chromeVisible) {
+                            topBar.animate().alpha(1f).setDuration(200L).start()
+                            bottomBar.animate().alpha(1f).setDuration(200L).start()
+                        }
+                    }
+                    return true
+                }
+            }
+            return true
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
+        window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            setTranslucent(true)
+        }
         SahlUi.applyEdgeToEdge(this, darkBars = true)
         favorites = MediaRepo.getFavorites(this)
 
@@ -263,11 +431,14 @@ class ViewerActivity : ComponentActivity() {
         }
 
         val dp = resources.displayMetrics.density
-        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val root = SwipeDismissLayout(this).apply { setBackgroundColor(Color.TRANSPARENT) }
+        backdropView = View(this).apply { setBackgroundColor(Color.BLACK) }
+        root.addView(backdropView, FrameLayout.LayoutParams(-1, -1))
         val clampedInitialIndex = initialIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
         activeItemId = items.getOrNull(clampedInitialIndex)?.id
 
         pager = ViewPager2(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
             adapter = ViewerAdapter()
             offscreenPageLimit = 1
             setPageTransformer { page, position ->
@@ -469,6 +640,7 @@ class ViewerActivity : ComponentActivity() {
         }
         activeVideoViews.clear()
         activePlayButtons.clear()
+        activeZoomViews.clear()
         viewerExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -491,6 +663,10 @@ class ViewerActivity : ComponentActivity() {
         val v = if (chromeVisible) View.VISIBLE else View.GONE
         topBar.visibility = v
         bottomBar.visibility = v
+        if (chromeVisible) {
+            topBar.alpha = 1f
+            bottomBar.alpha = 1f
+        }
     }
 
     private fun toggleFav() {
@@ -513,73 +689,85 @@ class ViewerActivity : ComponentActivity() {
             MediaRepo.shareUri(this, item.uri, item.mimeType)
             return
         }
-        val opts = arrayOf(
+        val opts = listOf(
             getString(R.string.share_original),
             getString(R.string.share_clean),
             getString(R.string.share_compress)
         )
-        AlertDialog.Builder(this)
-            .setTitle(R.string.action_share)
-            .setItems(opts) { _, which ->
-                when (which) {
-                    0 -> MediaRepo.shareUri(this, item.uri, item.mimeType)
-                    1 -> Thread {
-                        val cleanUri = ImageExportHelper.stripMetadataToCache(this, item)
-                        runOnUiThread {
-                            if (cleanUri != null) MediaRepo.shareUri(this, cleanUri, "image/jpeg")
-                            else Toast.makeText(this, "Export failed", Toast.LENGTH_SHORT).show()
-                        }
-                    }.start()
-                    2 -> showCompressDialog(item, shareAfter = true)
-                }
-            }.show()
+        SahlUi.showBottomSheetPicker(
+            c = this,
+            title = getString(R.string.action_share),
+            items = opts
+        ) { which ->
+            when (which) {
+                0 -> MediaRepo.shareUri(this, item.uri, item.mimeType)
+                1 -> Thread {
+                    val cleanUri = ImageExportHelper.stripMetadataToCache(this, item)
+                    runOnUiThread {
+                        if (cleanUri != null) MediaRepo.shareUri(this, cleanUri, "image/jpeg")
+                        else Toast.makeText(this, "Export failed", Toast.LENGTH_SHORT).show()
+                    }
+                }.start()
+                2 -> showCompressDialog(item, shareAfter = true)
+            }
+        }
     }
 
     private fun showCompressDialog(item: MediaItem, shareAfter: Boolean) {
         val dp = resources.displayMetrics.density
-        val presets = arrayOf(
+        val presets = listOf(
             CompressPreset.UNDER_500KB.label,
             CompressPreset.UNDER_1MB.label,
             CompressPreset.MAX_1080P.label,
             CompressPreset.CUSTOM.label
         )
-        AlertDialog.Builder(this)
-            .setTitle(R.string.compress_title)
-            .setItems(presets) { _, which ->
-                val preset = CompressPreset.entries[which]
-                if (preset == CompressPreset.CUSTOM) {
-                    var q = 80
-                    val box = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (8 * dp).toInt())
-                    }
-                    val lbl = TextView(this).apply { text = "Quality: 80%" }
-                    val sb = SeekBar(this).apply {
-                        max = 90
-                        progress = 70
-                        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                                q = p + 10
-                                lbl.text = "Quality: $q%"
-                            }
-                            override fun onStartTrackingTouch(s: SeekBar?) {}
-                            override fun onStopTrackingTouch(s: SeekBar?) {}
-                        })
-                    }
-                    box.addView(lbl)
-                    box.addView(sb)
-                    AlertDialog.Builder(this)
-                        .setTitle(R.string.compress_title)
-                        .setView(box)
-                        .setPositiveButton(if (shareAfter) R.string.action_share else R.string.compress_save_copy) { _, _ ->
-                            runCompress(item, preset, q, !shareAfter)
-                        }
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .show()
-                } else {
-                    runCompress(item, preset, 85, !shareAfter)
+        SahlUi.showBottomSheetPicker(
+            c = this,
+            title = getString(R.string.compress_title),
+            items = presets
+        ) { which ->
+            val preset = CompressPreset.entries[which]
+            if (preset == CompressPreset.CUSTOM) {
+                var q = 80
+                val box = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
                 }
-            }.show()
+                val lbl = TextView(this).apply {
+                    text = "Quality: 80%"
+                    textSize = 14f
+                    SahlUi.applyFont(this, bold = true)
+                    setTextColor(SahlUi.text(this@ViewerActivity))
+                    setPadding(0, 0, 0, (8 * dp).toInt())
+                }
+                val sb = SeekBar(this).apply {
+                    max = 90
+                    progress = 70
+                    thumbTintList = ColorStateList.valueOf(SahlUi.gold(this@ViewerActivity))
+                    progressTintList = ColorStateList.valueOf(SahlUi.gold(this@ViewerActivity))
+                    setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                        override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                            q = p + 10
+                            lbl.text = "Quality: $q%"
+                        }
+                        override fun onStartTrackingTouch(s: SeekBar?) {}
+                        override fun onStopTrackingTouch(s: SeekBar?) {}
+                    })
+                }
+                box.addView(lbl)
+                box.addView(sb)
+                SahlUi.sahlAlertDialog(
+                    c = this,
+                    title = getString(R.string.compress_title),
+                    customView = box,
+                    positiveLabel = getString(if (shareAfter) R.string.action_share else R.string.compress_save_copy),
+                    onPositive = { runCompress(item, preset, q, !shareAfter) },
+                    negativeLabel = getString(android.R.string.cancel)
+                )
+            } else {
+                runCompress(item, preset, 85, !shareAfter)
+            }
+        }
     }
 
     private fun runCompress(item: MediaItem, preset: CompressPreset, quality: Int, saveToGallery: Boolean) {
@@ -605,21 +793,247 @@ class ViewerActivity : ComponentActivity() {
             val details = MediaRepo.readExifDetails(this, item)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                val b = AlertDialog.Builder(this)
-                    .setTitle(R.string.action_info)
-                    .setMessage(details.summary)
-                    .setPositiveButton(android.R.string.ok, null)
-                details.latLong?.let { ll ->
-                    b.setNeutralButton(R.string.open_in_maps) { _, _ ->
-                        try {
-                            val geo = Uri.parse("geo:${ll[0]},${ll[1]}?q=${ll[0]},${ll[1]}")
-                            startActivity(Intent(Intent.ACTION_VIEW, geo))
-                        } catch (_: Exception) { }
-                    }
-                }
-                b.show()
+                showMediaInfoBottomSheet(item, details)
             }
         }
+    }
+
+    private fun showMediaInfoBottomSheet(item: MediaItem, details: ExifDetails) {
+        val dlg = Dialog(this)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+        val surfaceColor = Color.parseColor("#131D1A")
+        val borderColor = Color.parseColor("#253732")
+        val emeraldFill = Color.parseColor("#0B5D4B")
+        val tonalFill = Color.parseColor("#1C2B27")
+        val goldAccent = FAVORITE_GOLD
+        val textPrimary = Color.parseColor("#EDEBE4")
+        val textMuted = Color.parseColor("#9BA8A3")
+        val dividerColor = Color.parseColor("#21322D")
+
+        val basePadH = SahlUi.dp(this, 20f)
+        val basePadTop = SahlUi.dp(this, 10f)
+        val basePadBottom = SahlUi.dp(this, 20f)
+
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val r = SahlUi.dpf(this@ViewerActivity, 24f)
+            background = GradientDrawable().apply {
+                setColor(surfaceColor)
+                cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+                setStroke(SahlUi.dp(this@ViewerActivity, 1f).coerceAtLeast(1), borderColor)
+            }
+            setPadding(basePadH, basePadTop, basePadH, basePadBottom)
+        }
+        sheet.setOnApplyWindowInsetsListener { v, insets ->
+            val navIns = insets.getInsets(WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout())
+            v.setPadding(
+                basePadH + navIns.left,
+                basePadTop,
+                basePadH + navIns.right,
+                basePadBottom + navIns.bottom
+            )
+            insets
+        }
+
+        // Drag handle pill
+        sheet.addView(View(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#3B4E48"))
+                cornerRadius = SahlUi.dpf(this@ViewerActivity, 3f)
+            }
+            layoutParams = LinearLayout.LayoutParams(SahlUi.dp(this@ViewerActivity, 42f), SahlUi.dp(this@ViewerActivity, 4f)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = SahlUi.dp(this@ViewerActivity, 14f)
+            }
+        })
+
+        // Header row
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, SahlUi.dp(this@ViewerActivity, 12f))
+        }
+        headerRow.addView(TextView(this).apply {
+            text = getString(R.string.action_info)
+            textSize = 18.5f
+            SahlUi.applyFont(this, bold = true)
+            setTextColor(textPrimary)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        })
+        if (item.mimeType.isNotBlank()) {
+            headerRow.addView(TextView(this).apply {
+                text = item.mimeType.substringAfter('/').uppercase(Locale.US)
+                textSize = 11f
+                SahlUi.applyFont(this, bold = true)
+                setTextColor(goldAccent)
+                background = GradientDrawable().apply {
+                    setColor(tonalFill)
+                    cornerRadius = SahlUi.dpf(this@ViewerActivity, 10f)
+                    setStroke(SahlUi.dp(this@ViewerActivity, 1f).coerceAtLeast(1), borderColor)
+                }
+                setPadding(
+                    SahlUi.dp(this@ViewerActivity, 10f),
+                    SahlUi.dp(this@ViewerActivity, 4f),
+                    SahlUi.dp(this@ViewerActivity, 10f),
+                    SahlUi.dp(this@ViewerActivity, 4f)
+                )
+            })
+        }
+        sheet.addView(headerRow)
+
+        // Build structured rows from MediaItem + EXIF summary
+        val rows = mutableListOf<Pair<String, String>>()
+        rows.add(getString(R.string.info_filename) to item.name)
+        if (item.bucket.isNotBlank()) {
+            rows.add(getString(R.string.info_album) to item.bucket)
+        }
+        rows.add(getString(R.string.info_size) to MediaRepo.formatBytes(item.sizeBytes))
+        val formattedDate = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+            .format(Date(item.dateAddedSec * 1000L))
+        rows.add(getString(R.string.info_date) to formattedDate)
+        if (item.isVideo && item.durationMs > 0L) {
+            rows.add(getString(R.string.info_duration) to MediaRepo.formatDuration(item.durationMs))
+        }
+
+        // Parse extra EXIF lines (Resolution, Camera, ISO/f/exp/focal, GPS)
+        val lines = details.summary.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        for (line in lines.drop(1)) {
+            when {
+                line.startsWith("Album:") || line.startsWith("Size:") || line.startsWith("Date:") -> Unit
+                line.startsWith("Resolution:") ->
+                    rows.add(getString(R.string.info_resolution) to line.removePrefix("Resolution:").trim())
+                line.startsWith("Camera:") ->
+                    rows.add(getString(R.string.info_camera) to line.removePrefix("Camera:").trim())
+                line.startsWith("GPS:") ->
+                    rows.add(getString(R.string.info_gps) to line.removePrefix("GPS:").trim())
+                else ->
+                    rows.add(getString(R.string.info_exif) to line)
+            }
+        }
+
+        val infoList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(tonalFill)
+                cornerRadius = SahlUi.dpf(this@ViewerActivity, 16f)
+                setStroke(SahlUi.dp(this@ViewerActivity, 1f).coerceAtLeast(1), borderColor)
+            }
+            setPadding(
+                SahlUi.dp(this@ViewerActivity, 14f),
+                SahlUi.dp(this@ViewerActivity, 6f),
+                SahlUi.dp(this@ViewerActivity, 14f),
+                SahlUi.dp(this@ViewerActivity, 6f)
+            )
+        }
+
+        rows.forEachIndexed { idx, (label, value) ->
+            if (idx > 0) {
+                infoList.addView(View(this).apply {
+                    setBackgroundColor(dividerColor)
+                    layoutParams = LinearLayout.LayoutParams(-1, SahlUi.dp(this@ViewerActivity, 1f).coerceAtLeast(1))
+                })
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, SahlUi.dp(this@ViewerActivity, 10f), 0, SahlUi.dp(this@ViewerActivity, 10f))
+            }
+            row.addView(TextView(this).apply {
+                text = label
+                textSize = 12.5f
+                SahlUi.applyFont(this, bold = true)
+                setTextColor(goldAccent)
+                layoutParams = LinearLayout.LayoutParams(SahlUi.dp(this@ViewerActivity, 96f), -2).apply {
+                    marginEnd = SahlUi.dp(this@ViewerActivity, 10f)
+                }
+            })
+            row.addView(TextView(this).apply {
+                text = value
+                textSize = 13.5f
+                SahlUi.applyFont(this, bold = false)
+                setTextColor(textPrimary)
+                setTextIsSelectable(true)
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            })
+            infoList.addView(row)
+        }
+
+        sheet.addView(
+            ScrollView(this).apply { addView(infoList) },
+            LinearLayout.LayoutParams(-1, -2).apply {
+                bottomMargin = SahlUi.dp(this@ViewerActivity, 16f)
+            }
+        )
+
+        // Action buttons row
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        }
+
+        fun darkSheetPill(label: String, filled: Boolean, onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 13.5f
+            SahlUi.applyFont(this, bold = true)
+            setTextColor(if (filled) Color.WHITE else textPrimary)
+            gravity = Gravity.CENTER
+            background = SahlUi.ripplePill(
+                this@ViewerActivity,
+                fillColor = if (filled) emeraldFill else tonalFill,
+                strokeColor = if (filled) goldAccent else borderColor,
+                radiusDp = 22f,
+                rippleColor = BAR_RIPPLE_COLOR
+            )
+            setPadding(
+                SahlUi.dp(this@ViewerActivity, 16f),
+                SahlUi.dp(this@ViewerActivity, 10f),
+                SahlUi.dp(this@ViewerActivity, 16f),
+                SahlUi.dp(this@ViewerActivity, 10f)
+            )
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+
+        details.latLong?.let { ll ->
+            btnRow.addView(darkSheetPill(getString(R.string.open_in_maps), filled = false) {
+                try {
+                    val geo = Uri.parse("geo:${ll[0]},${ll[1]}?q=${ll[0]},${ll[1]}")
+                    startActivity(Intent(Intent.ACTION_VIEW, geo))
+                } catch (_: Exception) { }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                    marginEnd = SahlUi.dp(this@ViewerActivity, 8f)
+                }
+            })
+        }
+
+        btnRow.addView(darkSheetPill(getString(R.string.info_copy_details), filled = false) {
+            val copyText = rows.joinToString("\n") { "${it.first}: ${it.second}" }
+            getSystemService(ClipboardManager::class.java)
+                ?.setPrimaryClip(ClipData.newPlainText("media_info", copyText))
+            Toast.makeText(this@ViewerActivity, R.string.info_copied, Toast.LENGTH_SHORT).show()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                marginEnd = SahlUi.dp(this@ViewerActivity, 8f)
+            }
+        })
+
+        btnRow.addView(darkSheetPill(getString(R.string.info_done), filled = true) {
+            dlg.dismiss()
+        })
+
+        sheet.addView(btnRow)
+
+        dlg.setContentView(sheet)
+        dlg.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+        }
+        dlg.show()
+        sheet.requestApplyInsets()
     }
 
     private fun trashCurrent() {
@@ -645,24 +1059,33 @@ class ViewerActivity : ComponentActivity() {
             .distinct()
             .filter { it.isNotBlank() }
         val choices = albums + getString(R.string.new_album)
-        AlertDialog.Builder(this)
-            .setTitle(if (moveAfterCopy) R.string.action_move_to else R.string.action_copy_to)
-            .setItems(choices.toTypedArray()) { _, idx ->
-                if (idx == choices.lastIndex) {
-                    val input = EditText(this).apply { hint = getString(R.string.new_album_hint) }
-                    AlertDialog.Builder(this)
-                        .setTitle(R.string.new_album)
-                        .setView(input)
-                        .setPositiveButton(android.R.string.ok) { _, _ ->
-                            val name = input.text.toString().trim()
-                            if (name.isNotEmpty()) executeTransfer(item, name, moveAfterCopy)
-                        }
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .show()
-                } else {
-                    executeTransfer(item, choices[idx], moveAfterCopy)
+        SahlUi.showBottomSheetPicker(
+            c = this,
+            title = getString(if (moveAfterCopy) R.string.action_move_to else R.string.action_copy_to),
+            items = choices
+        ) { idx ->
+            if (idx == choices.lastIndex) {
+                val input = EditText(this).apply {
+                    hint = getString(R.string.new_album_hint)
+                    setTextColor(SahlUi.text(this@ViewerActivity))
+                    setHintTextColor(SahlUi.sub(this@ViewerActivity))
+                    SahlUi.applyFont(this)
                 }
-            }.show()
+                SahlUi.sahlAlertDialog(
+                    c = this,
+                    title = getString(R.string.new_album),
+                    customView = input,
+                    positiveLabel = getString(android.R.string.ok),
+                    onPositive = {
+                        val name = input.text.toString().trim()
+                        if (name.isNotEmpty()) executeTransfer(item, name, moveAfterCopy)
+                    },
+                    negativeLabel = getString(android.R.string.cancel)
+                )
+            } else {
+                executeTransfer(item, choices[idx], moveAfterCopy)
+            }
+        }
     }
 
     private fun executeTransfer(item: MediaItem, targetAlbum: String, moveAfterCopy: Boolean) {
@@ -694,37 +1117,40 @@ class ViewerActivity : ComponentActivity() {
             opts.add(getString(R.string.compress_title))
             opts.add(getString(R.string.action_wallpaper))
         }
-        AlertDialog.Builder(this)
-            .setItems(opts.toTypedArray()) { _, which ->
-                when (opts[which]) {
-                    getString(R.string.action_move_to) -> pickAlbumAndTransfer(item, moveAfterCopy = true)
-                    getString(R.string.action_copy_to) -> pickAlbumAndTransfer(item, moveAfterCopy = false)
-                    getString(R.string.compress_title) -> showCompressDialog(item, shareAfter = false)
-                    getString(R.string.action_lock) -> {
-                        if (viewerExecutor.isShutdown) return@setItems
-                        viewerExecutor.execute {
-                            val vaultFile = MediaRepo.moveToVault(this, item)
-                            runOnUiThread {
-                                if (isFinishing || isDestroyed) return@runOnUiThread
-                                if (vaultFile != null) {
-                                    pendingVaultFile = vaultFile
-                                    trashItem(item)
-                                }
+        SahlUi.showBottomSheetPicker(
+            c = this,
+            title = getString(R.string.more_options),
+            items = opts
+        ) { which ->
+            when (opts[which]) {
+                getString(R.string.action_move_to) -> pickAlbumAndTransfer(item, moveAfterCopy = true)
+                getString(R.string.action_copy_to) -> pickAlbumAndTransfer(item, moveAfterCopy = false)
+                getString(R.string.compress_title) -> showCompressDialog(item, shareAfter = false)
+                getString(R.string.action_lock) -> {
+                    if (viewerExecutor.isShutdown) return@showBottomSheetPicker
+                    viewerExecutor.execute {
+                        val vaultFile = MediaRepo.moveToVault(this, item)
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            if (vaultFile != null) {
+                                pendingVaultFile = vaultFile
+                                trashItem(item)
                             }
                         }
                     }
-                    getString(R.string.action_wallpaper) -> {
-                        Thread {
-                            val bmp = MediaRepo.decodeSampledBitmap(this, item.uri, 8_000_000L)
-                            if (bmp != null) {
-                                WallpaperManager.getInstance(this).setBitmap(bmp)
-                                bmp.recycle()
-                                runOnUiThread { Toast.makeText(this, R.string.wallpaper_set, Toast.LENGTH_SHORT).show() }
-                            }
-                        }.start()
-                    }
                 }
-            }.show()
+                getString(R.string.action_wallpaper) -> {
+                    Thread {
+                        val bmp = MediaRepo.decodeSampledBitmap(this, item.uri, 8_000_000L)
+                        if (bmp != null) {
+                            WallpaperManager.getInstance(this).setBitmap(bmp)
+                            bmp.recycle()
+                            runOnUiThread { Toast.makeText(this, R.string.wallpaper_set, Toast.LENGTH_SHORT).show() }
+                        }
+                    }.start()
+                }
+            }
+        }
     }
 
     private fun showTrimDialog(item: MediaItem, durationMs: Long) {
@@ -734,20 +1160,27 @@ class ViewerActivity : ComponentActivity() {
         var endMs = totalMs
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (8 * dp).toInt())
+            setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
         }
         val infoLabel = TextView(this).apply {
             text = "${MediaRepo.formatDuration(startMs)} – ${MediaRepo.formatDuration(endMs)}"
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, 0, (8 * dp).toInt())
+            textSize = 15f
+            SahlUi.applyFont(this, bold = true)
+            setTextColor(SahlUi.gold(this@ViewerActivity))
+            setPadding(0, 0, 0, (10 * dp).toInt())
         }
+        val goldTint = ColorStateList.valueOf(SahlUi.gold(this))
         val sbStart = SeekBar(this).apply {
             max = (totalMs / 1000L).toInt().coerceAtLeast(1)
             progress = 0
+            thumbTintList = goldTint
+            progressTintList = goldTint
         }
         val sbEnd = SeekBar(this).apply {
             max = sbStart.max
             progress = sbStart.max
+            thumbTintList = goldTint
+            progressTintList = goldTint
         }
         val updateLbl = {
             infoLabel.text = "${MediaRepo.formatDuration(startMs)} – ${MediaRepo.formatDuration(endMs)}"
@@ -769,15 +1202,28 @@ class ViewerActivity : ComponentActivity() {
             override fun onStopTrackingTouch(s: SeekBar?) {}
         })
         box.addView(infoLabel)
-        box.addView(TextView(this).apply { text = getString(R.string.video_trim_start) })
+        box.addView(TextView(this).apply {
+            text = getString(R.string.video_trim_start)
+            textSize = 13f
+            SahlUi.applyFont(this)
+            setTextColor(SahlUi.sub(this@ViewerActivity))
+        })
         box.addView(sbStart)
-        box.addView(TextView(this).apply { text = getString(R.string.video_trim_end) })
+        box.addView(TextView(this).apply {
+            text = getString(R.string.video_trim_end)
+            textSize = 13f
+            SahlUi.applyFont(this)
+            setTextColor(SahlUi.sub(this@ViewerActivity))
+            setPadding(0, (8 * dp).toInt(), 0, 0)
+        })
         box.addView(sbEnd)
 
-        AlertDialog.Builder(this)
-            .setTitle(R.string.video_trim_title)
-            .setView(box)
-            .setPositiveButton(R.string.editor_apply) { _, _ ->
+        SahlUi.sahlAlertDialog(
+            c = this,
+            title = getString(R.string.video_trim_title),
+            customView = box,
+            positiveLabel = getString(R.string.editor_apply),
+            onPositive = {
                 Thread {
                     val out = VideoTrimmer.trimLossless(this, item.uri, startMs, endMs)
                     runOnUiThread {
@@ -789,9 +1235,9 @@ class ViewerActivity : ComponentActivity() {
                         }
                     }
                 }.start()
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            },
+            negativeLabel = getString(android.R.string.cancel)
+        )
     }
 
     inner class ViewerAdapter : RecyclerView.Adapter<ViewerAdapter.VH>() {
@@ -799,6 +1245,7 @@ class ViewerActivity : ComponentActivity() {
             var ownedBitmap: Bitmap? = null
             var boundKey: String? = null
             var videoView: VideoView? = null
+            var zoomView: ZoomImageView? = null
             var handler: Handler? = null
 
             fun cleanup() {
@@ -810,10 +1257,15 @@ class ViewerActivity : ComponentActivity() {
                     try { vv.stopPlayback() } catch (_: Exception) { }
                 }
                 videoView = null
+                val currentZv = zoomView
+                zoomView = null
                 boundKey?.let { key ->
                     if (currentVv == null || activeVideoViews[key] === currentVv) {
                         activeVideoViews.remove(key)
                         activePlayButtons.remove(key)
+                    }
+                    if (currentZv == null || activeZoomViews[key] === currentZv) {
+                        activeZoomViews.remove(key)
                     }
                     boundKey = null
                 }
@@ -828,7 +1280,7 @@ class ViewerActivity : ComponentActivity() {
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
             val box = FrameLayout(parent.context).apply {
                 layoutParams = ViewGroup.LayoutParams(-1, -1)
-                setBackgroundColor(Color.BLACK)
+                setBackgroundColor(Color.TRANSPARENT)
             }
             return VH(box)
         }
@@ -1054,6 +1506,8 @@ class ViewerActivity : ComponentActivity() {
                 val zv = ZoomImageView(holder.container.context).apply {
                     onSingleTap = { toggleChrome() }
                 }
+                holder.zoomView = zv
+                activeZoomViews[itemKey] = zv
                 val thumb = MediaRepo.getCachedThumbnail(item.id)
                 if (thumb != null) {
                     zv.setImageBitmap(thumb)
