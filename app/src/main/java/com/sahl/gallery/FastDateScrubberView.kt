@@ -8,9 +8,12 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class FastDateScrubberView(context: Context) : View(context) {
-    var onScrubFraction: ((fraction: Float, dragging: Boolean) -> Unit)? = null
+    var onScrubFraction: ((fraction: Float) -> Unit)? = null
     var label: String = ""
         set(value) {
             field = value
@@ -19,9 +22,41 @@ class FastDateScrubberView(context: Context) : View(context) {
 
     private var dragging = false
     private var thumbFraction = 0f
+    private var pointerId = -1
+    private var downY = 0f
+    private var thumbGrabOffset = 0f
 
     private val dp = resources.displayMetrics.density
-    private val handleTouchWidth = 40f * dp
+    val gutterWidth = (18f * dp).roundToInt()
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private val padY = 16f * dp
+    private val thumbWidth = 8f * dp
+    private val thumbHeight = 36f * dp
+    private val thumbTravel: Float
+        get() = (height - 2f * padY - thumbHeight).coerceAtLeast(1f)
+    private val thumbTop: Float
+        get() = padY + thumbFraction * thumbTravel
+    private val trackX: Float
+        get() = if (isRtlLayout()) gutterWidth / 2f else width - gutterWidth / 2f
+
+    private val hideThumb = Runnable { visibility = INVISIBLE }
+
+    var available = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (value) {
+                revealThumb()
+            } else {
+                removeCallbacks(hideThumb)
+                stopTracking()
+                visibility = GONE
+            }
+        }
+
+    init {
+        visibility = GONE
+    }
 
     private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0x55888888
@@ -50,10 +85,17 @@ class FastDateScrubberView(context: Context) : View(context) {
     private val rect = RectF()
 
     fun setThumbFraction(fraction: Float) {
-        if (!dragging) {
+        if (available && pointerId == -1) {
             thumbFraction = fraction.coerceIn(0f, 1f)
+            revealThumb()
             invalidate()
         }
+    }
+
+    private fun revealThumb() {
+        visibility = VISIBLE
+        removeCallbacks(hideThumb)
+        postDelayed(hideThumb, 1500L)
     }
 
     private fun isRtlLayout(): Boolean = layoutDirection == View.LAYOUT_DIRECTION_RTL
@@ -65,19 +107,13 @@ class FastDateScrubberView(context: Context) : View(context) {
         if (w <= 0f || h <= 0f) return
 
         val rtl = isRtlLayout()
-        val padY = 16f * dp
         val trackW = 4f * dp
-        val thumbW = 8f * dp
-        val thumbH = 36f * dp
-        val usableH = (h - padY * 2f - thumbH).coerceAtLeast(1f)
-        val thumbY = padY + thumbFraction * usableH
-
-        val trackX = if (rtl) 10f * dp else w - 10f * dp
+        val thumbY = thumbTop
         rect.set(trackX - trackW / 2f, padY, trackX + trackW / 2f, h - padY)
         canvas.drawRoundRect(rect, trackW / 2f, trackW / 2f, trackPaint)
 
-        rect.set(trackX - thumbW / 2f, thumbY, trackX + thumbW / 2f, thumbY + thumbH)
-        canvas.drawRoundRect(rect, thumbW / 2f, thumbW / 2f, thumbPaint)
+        rect.set(trackX - thumbWidth / 2f, thumbY, trackX + thumbWidth / 2f, thumbY + thumbHeight)
+        canvas.drawRoundRect(rect, thumbWidth / 2f, thumbWidth / 2f, thumbPaint)
 
         if (dragging && label.isNotEmpty()) {
             val tw = textPaint.measureText(label)
@@ -88,7 +124,7 @@ class FastDateScrubberView(context: Context) : View(context) {
             } else {
                 (trackX - 16f * dp - bw).coerceAtLeast(4f * dp)
             }
-            val by = (thumbY + thumbH / 2f - bh / 2f).coerceIn(4f * dp, (h - bh - 4f * dp).coerceAtLeast(4f * dp))
+            val by = (thumbY + thumbHeight / 2f - bh / 2f).coerceIn(4f * dp, (h - bh - 4f * dp).coerceAtLeast(4f * dp))
             rect.set(bx, by, bx + bw, by + bh)
             canvas.drawRoundRect(rect, bh / 2f, bh / 2f, bubblePaint)
             canvas.drawRoundRect(rect, bh / 2f, bh / 2f, bubbleStrokePaint)
@@ -100,40 +136,55 @@ class FastDateScrubberView(context: Context) : View(context) {
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val padY = 16f * dp
-        val usableH = (height - padY * 2f).coerceAtLeast(1f)
+        if (!available || visibility != VISIBLE) return false
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                val rtl = isRtlLayout()
-                val inHandle = if (rtl) {
-                    event.x <= handleTouchWidth
-                } else {
-                    event.x >= width - handleTouchWidth
-                }
-                if (!inHandle) return false
-                dragging = true
+                val withinThumb = abs(event.x - trackX) <= thumbWidth / 2f + 2f * dp &&
+                    event.y >= thumbTop && event.y <= thumbTop + thumbHeight
+                if (!withinThumb) return false
+                pointerId = event.getPointerId(0)
+                downY = event.y
+                thumbGrabOffset = downY - thumbTop
+                removeCallbacks(hideThumb)
                 parent?.requestDisallowInterceptTouchEvent(true)
-                thumbFraction = ((event.y - padY) / usableH).coerceIn(0f, 1f)
-                onScrubFraction?.invoke(thumbFraction, true)
-                invalidate()
-                return true
             }
             MotionEvent.ACTION_MOVE -> {
-                if (!dragging) return false
-                thumbFraction = ((event.y - padY) / usableH).coerceIn(0f, 1f)
-                onScrubFraction?.invoke(thumbFraction, true)
+                val index = event.findPointerIndex(pointerId)
+                if (index < 0) return false
+                val y = event.getY(index)
+                if (!dragging && abs(y - downY) <= touchSlop) return true
+                dragging = true
+                thumbFraction = ((y - thumbGrabOffset - padY) / thumbTravel).coerceIn(0f, 1f)
+                onScrubFraction?.invoke(thumbFraction)
                 invalidate()
-                return true
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (event.getPointerId(event.actionIndex) == pointerId) finishTouch()
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (!dragging) return false
-                dragging = false
-                parent?.requestDisallowInterceptTouchEvent(false)
-                onScrubFraction?.invoke(thumbFraction, false)
-                invalidate()
-                return true
+                if (pointerId != -1) finishTouch()
             }
         }
-        return false
+        return true
+    }
+
+    private fun finishTouch() {
+        stopTracking()
+        revealThumb()
+        invalidate()
+    }
+
+    private fun stopTracking() {
+        if (pointerId != -1) parent?.requestDisallowInterceptTouchEvent(false)
+        pointerId = -1
+        dragging = false
+        label = ""
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(hideThumb)
+        stopTracking()
+        if (available) visibility = INVISIBLE
+        super.onDetachedFromWindow()
     }
 }

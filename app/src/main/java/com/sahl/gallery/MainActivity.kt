@@ -246,7 +246,8 @@ class MainActivity : ComponentActivity() {
     private fun recomputeTileSizes() {
         val w = resources.displayMetrics.widthPixels.coerceAtLeast(1)
         val dp = resources.displayMetrics.density
-        tileSizePx = (w / gridCols).coerceAtLeast(1)
+        val gutterWidth = if (::dateScrubber.isInitialized && dateScrubber.available) dateScrubber.gutterWidth else 0
+        tileSizePx = ((w - gutterWidth) / gridCols).coerceAtLeast(1)
         albumCoverSizePx = (w / 2 - (24 * dp).toInt()).coerceAtLeast((80 * dp).toInt())
     }
 
@@ -580,10 +581,10 @@ class MainActivity : ComponentActivity() {
             })
         }
         dateScrubber = FastDateScrubberView(this).apply {
-            visibility = View.GONE
-            onScrubFraction = { fraction, _ ->
+            onScrubFraction = { fraction ->
                 if (timelineEntries.isNotEmpty()) {
                     val pos = (fraction * (timelineEntries.size - 1)).toInt().coerceIn(0, timelineEntries.size - 1)
+                    if (recycler.scrollState != RecyclerView.SCROLL_STATE_IDLE) recycler.stopScroll()
                     (recycler.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(pos, 0)
                     label = when (val e = timelineEntries[pos]) {
                         is TimelineEntry.Header -> e.title
@@ -597,7 +598,7 @@ class MainActivity : ComponentActivity() {
         }
         val recyclerWrap = FrameLayout(this)
         recyclerWrap.addView(recycler, FrameLayout.LayoutParams(-1, -1))
-        // Wide enough (180dp) so the floating date pill never clips; hit-testing stays restricted to the narrow edge handle.
+        // Leave room for the date pill while the thumb uses the grid's end gutter.
         recyclerWrap.addView(dateScrubber, FrameLayout.LayoutParams((180 * dp).toInt(), -1, Gravity.END))
         col.addView(recyclerWrap, LinearLayout.LayoutParams(-1, 0, 1f))
 
@@ -891,7 +892,7 @@ class MainActivity : ComponentActivity() {
 
         if (activeTab == 1 && activeAlbumType == null) {
             emptyText.visibility = View.GONE
-            dateScrubber.visibility = View.GONE
+            updateDateScrubberAvailability(false)
             albumCards = buildAlbumCardSnapshot()
             if (recycler.adapter is AlbumAdapter) {
                 recycler.adapter?.notifyDataSetChanged()
@@ -933,17 +934,23 @@ class MainActivity : ComponentActivity() {
         entries.addAll(grouped)
         timelineEntries = entries
 
-        dateScrubber.visibility = if (activeTab == 0 && (photoSort == PhotoSort.NEWEST || photoSort == PhotoSort.OLDEST) && sorted.size > 30) {
-            View.VISIBLE
-        } else {
-            View.GONE
-        }
+        updateDateScrubberAvailability(
+            activeTab == 0 && (photoSort == PhotoSort.NEWEST || photoSort == PhotoSort.OLDEST) && sorted.size > 30
+        )
         emptyText.visibility = if (timelineEntries.isEmpty()) View.VISIBLE else View.GONE
         if (recycler.adapter is TimelineAdapter) {
             recycler.adapter?.notifyDataSetChanged()
         } else {
             recycler.adapter = TimelineAdapter()
         }
+    }
+
+    private fun updateDateScrubberAvailability(available: Boolean) {
+        if (dateScrubber.available == available) return
+        dateScrubber.available = available
+        recycler.setPaddingRelative(0, 0, if (available) dateScrubber.gutterWidth else 0, 0)
+        recomputeTileSizes()
+        refreshVisibleTileSizes()
     }
 
     private fun updateSelectionBar() {

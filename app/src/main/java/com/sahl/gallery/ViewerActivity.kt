@@ -3,8 +3,10 @@ package com.sahl.gallery
 import android.annotation.SuppressLint
 import android.app.Dialog
 import android.app.WallpaperManager
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
@@ -1149,6 +1151,20 @@ class ViewerActivity : ComponentActivity() {
     }
 
     private fun showWallpaperPicker(uri: Uri) {
+        if (uri.scheme == ContentResolver.SCHEME_CONTENT) {
+            val launchedCropPicker = tryLaunchWallpaperPicker {
+                WallpaperManager.getInstance(this).getCropAndSetWallpaperIntent(uri)
+            }
+            if (launchedCropPicker) return
+
+            val launchedAttachPicker = tryLaunchWallpaperPicker {
+                Intent(Intent.ACTION_ATTACH_DATA)
+                    .setDataAndType(uri, "image/*")
+                    .putExtra("mimeType", "image/*")
+            }
+            if (launchedAttachPicker) return
+        }
+
         val targets = listOf(
             R.string.wallpaper_home_screen to WallpaperManager.FLAG_SYSTEM,
             R.string.wallpaper_lock_screen to WallpaperManager.FLAG_LOCK,
@@ -1161,6 +1177,17 @@ class ViewerActivity : ComponentActivity() {
         ) { index ->
             setWallpaper(uri, targets[index].second)
         }
+    }
+
+    private fun tryLaunchWallpaperPicker(createIntent: () -> Intent): Boolean = try {
+        startActivity(createIntent().addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        true
+    } catch (_: IllegalArgumentException) {
+        false
+    } catch (_: ActivityNotFoundException) {
+        false
+    } catch (_: SecurityException) {
+        false
     }
 
     private fun setWallpaper(uri: Uri, flags: Int) {
