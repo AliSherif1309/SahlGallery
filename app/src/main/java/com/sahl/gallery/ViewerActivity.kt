@@ -44,8 +44,12 @@ import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -1139,17 +1143,48 @@ class ViewerActivity : ComponentActivity() {
                         }
                     }
                 }
-                getString(R.string.action_wallpaper) -> {
-                    Thread {
-                        val bmp = MediaRepo.decodeSampledBitmap(this, item.uri, 8_000_000L)
-                        if (bmp != null) {
-                            WallpaperManager.getInstance(this).setBitmap(bmp)
-                            bmp.recycle()
-                            runOnUiThread { Toast.makeText(this, R.string.wallpaper_set, Toast.LENGTH_SHORT).show() }
-                        }
-                    }.start()
+                getString(R.string.action_wallpaper) -> showWallpaperPicker(item.uri)
+            }
+        }
+    }
+
+    private fun showWallpaperPicker(uri: Uri) {
+        val targets = listOf(
+            R.string.wallpaper_home_screen to WallpaperManager.FLAG_SYSTEM,
+            R.string.wallpaper_lock_screen to WallpaperManager.FLAG_LOCK,
+            R.string.wallpaper_home_and_lock_screens to (WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK)
+        )
+        SahlUi.showBottomSheetPicker(
+            c = this,
+            title = getString(R.string.wallpaper_choose_target),
+            items = targets.map { (label, _) -> getString(label) }
+        ) { index ->
+            setWallpaper(uri, targets[index].second)
+        }
+    }
+
+    private fun setWallpaper(uri: Uri, flags: Int) {
+        lifecycleScope.launch {
+            val context = applicationContext
+            val success = withContext(Dispatchers.IO) {
+                val bitmap = MediaRepo.decodeSampledBitmap(context, uri, 8_000_000L)
+                    ?: return@withContext false
+                try {
+                    val manager = WallpaperManager.getInstance(context)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        manager.setBitmap(bitmap, null, true, flags) != 0
+                    } else {
+                        manager.setBitmap(bitmap)
+                        true
+                    }
+                } catch (_: Exception) {
+                    false
+                } finally {
+                    bitmap.recycle()
                 }
             }
+            val message = if (success) R.string.wallpaper_set else R.string.wallpaper_set_failed
+            Toast.makeText(this@ViewerActivity, message, Toast.LENGTH_SHORT).show()
         }
     }
 
