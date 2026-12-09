@@ -32,6 +32,11 @@
     <string name="action_lock">إخفاء في الخزنة</string>
     <string name="action_copy_to">نسخ إلى ألبوم</string>
     <string name="wallpaper_set">تم تحديث الخلفية</string>
+    <string name="wallpaper_choose_target">اختر شاشة الخلفية</string>
+    <string name="wallpaper_home_screen">الشاشة الرئيسية</string>
+    <string name="wallpaper_lock_screen">شاشة القفل</string>
+    <string name="wallpaper_home_and_lock_screens">الشاشة الرئيسية وشاشة القفل</string>
+    <string name="wallpaper_set_failed">تعذّر تعيين الخلفية</string>
     <string name="copied_to_album">تم النسخ إلى %1$s</string>
     <string name="editor_title">تعديل الصورة</string>
     <string name="editor_auto">تحسين تلقائي</string>
