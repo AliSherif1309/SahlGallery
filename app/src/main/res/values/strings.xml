@@ -36,6 +36,7 @@
     <string name="wallpaper_home_screen">Home screen</string>
     <string name="wallpaper_lock_screen">Lock screen</string>
     <string name="wallpaper_home_and_lock_screens">Home &amp; Lock screens</string>
+    <string name="wallpaper_system_picker">More / System picker</string>
     <string name="wallpaper_set_failed">Couldn’t set wallpaper</string>
     <string name="copied_to_album">Copied to %1$s</string>
     <string name="editor_title">Edit Photo</string>

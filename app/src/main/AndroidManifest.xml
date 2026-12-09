@@ -20,10 +20,6 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.HOME" />
         </intent>
-        <intent>
-            <action android:name="android.service.wallpaper.CROP_AND_SET_WALLPAPER" />
-            <data android:scheme="content" />
-        </intent>
         <package android:name="com.sahl.phone" />
         <package android:name="com.sahl.contacts" />
         <package android:name="com.sahl.messages" />

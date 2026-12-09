@@ -1151,20 +1151,6 @@ class ViewerActivity : ComponentActivity() {
     }
 
     private fun showWallpaperPicker(uri: Uri) {
-        if (uri.scheme == ContentResolver.SCHEME_CONTENT) {
-            val launchedCropPicker = tryLaunchWallpaperPicker {
-                WallpaperManager.getInstance(this).getCropAndSetWallpaperIntent(uri)
-            }
-            if (launchedCropPicker) return
-
-            val launchedAttachPicker = tryLaunchWallpaperPicker {
-                Intent(Intent.ACTION_ATTACH_DATA)
-                    .setDataAndType(uri, "image/*")
-                    .putExtra("mimeType", "image/*")
-            }
-            if (launchedAttachPicker) return
-        }
-
         val targets = listOf(
             R.string.wallpaper_home_screen to WallpaperManager.FLAG_SYSTEM,
             R.string.wallpaper_lock_screen to WallpaperManager.FLAG_LOCK,
@@ -1173,21 +1159,32 @@ class ViewerActivity : ComponentActivity() {
         SahlUi.showBottomSheetPicker(
             c = this,
             title = getString(R.string.wallpaper_choose_target),
-            items = targets.map { (label, _) -> getString(label) }
+            items = targets.map { (label, _) -> getString(label) } + getString(R.string.wallpaper_system_picker)
         ) { index ->
-            setWallpaper(uri, targets[index].second)
+            if (index == targets.size) {
+                launchSystemWallpaperPicker(uri)
+            } else {
+                setWallpaper(uri, targets[index].second)
+            }
         }
     }
 
-    private fun tryLaunchWallpaperPicker(createIntent: () -> Intent): Boolean = try {
-        startActivity(createIntent().addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-        true
-    } catch (_: IllegalArgumentException) {
-        false
-    } catch (_: ActivityNotFoundException) {
-        false
-    } catch (_: SecurityException) {
-        false
+    private fun launchSystemWallpaperPicker(uri: Uri) {
+        if (uri.scheme == ContentResolver.SCHEME_CONTENT) {
+            val attachIntent = Intent(Intent.ACTION_ATTACH_DATA)
+                .setDataAndType(uri, "image/*")
+                .putExtra("mimeType", "image/*")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            try {
+                startActivity(Intent.createChooser(attachIntent, getString(R.string.wallpaper_system_picker)))
+                return
+            } catch (_: ActivityNotFoundException) {
+                // Show the existing failure message below.
+            } catch (_: SecurityException) {
+                // The source URI may not allow forwarding its read grant.
+            }
+        }
+        Toast.makeText(this, R.string.wallpaper_set_failed, Toast.LENGTH_SHORT).show()
     }
 
     private fun setWallpaper(uri: Uri, flags: Int) {
