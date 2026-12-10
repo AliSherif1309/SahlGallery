@@ -26,7 +26,7 @@
     <string name="action_share">مشاركة</string>
     <string name="action_edit">تعديل</string>
     <string name="action_info">التفاصيل</string>
-    <string name="action_delete">نقل للسلة</string>
+    <string name="action_delete">نقل إلى السلة</string>
     <string name="action_favorite">المفضلة</string>
     <string name="action_wallpaper">تعيين كخلفية</string>
     <string name="action_lock">إخفاء في الخزنة</string>
@@ -61,7 +61,7 @@
     <string name="cleanup_title">مساعد التنظيف</string>
     <string name="cleanup_scanning">جارٍ البحث عن الصور المكررة والملفات الكبيرة…</string>
     <string name="cleanup_duplicates">صور مكررة أو متشابهة</string>
-    <string name="cleanup_large">ملفات كبيرة (+20 ميجا)</string>
+    <string name="cleanup_large">ملفات كبيرة (+20 ميجابايت)</string>
     <string name="cleanup_screenshots">لقطات الشاشة</string>
     <string name="cleanup_ready">اختر العناصر لنقلها إلى السلة</string>
     <string name="cleanup_reclaimable">يمكن توفير %1$s</string>
@@ -139,13 +139,13 @@
     <string name="editor_discard_annotations_title">مسح الرسومات؟</string>
     <string name="editor_discard_annotations_msg">سيؤدي تطبيق القص أو التحويل إلى مسح الرسومات والتعليقات الحالية.</string>
     <string name="editor_continue">متابعة</string>
-    <string name="editor_processing">جارٍ المعالجة…</string>
-    <string name="editor_save_failed">تعذر حفظ النسخة المعدلة</string>
+    <string name="editor_processing">قيد المعالجة…</string>
+    <string name="editor_save_failed">تعذّر حفظ النسخة المعدلة</string>
     <string name="settings_section_display">العرض</string>
     <string name="settings_section_privacy">الخصوصية</string>
     <string name="settings_section_updates">التحديثات</string>
     <string name="settings_sahl_union">اتحاد سهل</string>
-    <string name="sahl_union_downloading">جارٍ تحميل %1$s…</string>
+    <string name="sahl_union_downloading">جارٍ تنزيل سهل %1$s…</string>
     <string name="action_pdf">PDF</string>
     <string name="editor_redo">إعادة</string>
     <string name="editor_adjust">ضبط</string>
