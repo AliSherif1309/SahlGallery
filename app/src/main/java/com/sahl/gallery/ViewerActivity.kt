@@ -99,6 +99,7 @@ class ViewerActivity : ComponentActivity() {
     private val activeVideoOverlays = HashMap<String, View>()
     private val activeZoomViews = HashMap<String, ZoomImageView>()
     private var bottomBarHeightPx = 0
+    private var isWindowTranslucent = false
 
     private val trashLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
@@ -257,6 +258,22 @@ class ViewerActivity : ComponentActivity() {
         }
     }
 
+    private fun setSwipeDismissTranslucency(enabled: Boolean) {
+        if (isWindowTranslucent == enabled) return
+        isWindowTranslucent = enabled
+        if (enabled) {
+            window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setTranslucent(true)
+            }
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setTranslucent(false)
+            }
+            window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+        }
+    }
+
     private inner class SwipeDismissLayout(context: Context) : FrameLayout(context) {
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
         private val dismissDistancePx = SahlUi.dpf(context, 110f)
@@ -311,6 +328,11 @@ class ViewerActivity : ComponentActivity() {
                     }
                     if (dy > touchSlop && abs(dy) > abs(dx) * 1.3f) {
                         isDismissDragging = true
+                        pager.animate().cancel()
+                        backdropView.animate().cancel()
+                        topBar.animate().cancel()
+                        bottomBar.animate().cancel()
+                        setSwipeDismissTranslucency(true)
                         pager.isUserInputEnabled = false
                         parent?.requestDisallowInterceptTouchEvent(true)
                         return true
@@ -381,7 +403,15 @@ class ViewerActivity : ComponentActivity() {
                             .scaleY(1f)
                             .setDuration(200L)
                             .start()
-                        backdropView.animate().alpha(1f).setDuration(200L).start()
+                        backdropView.animate()
+                            .alpha(1f)
+                            .setDuration(200L)
+                            .withEndAction {
+                                if (!isDismissDragging && !isFinishing && !isDestroyed) {
+                                    setSwipeDismissTranslucency(false)
+                                }
+                            }
+                            .start()
                         if (chromeVisible) {
                             topBar.animate().alpha(1f).setDuration(200L).start()
                             bottomBar.animate().alpha(1f).setDuration(200L).start()
@@ -397,10 +427,7 @@ class ViewerActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
-        window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            setTranslucent(true)
-        }
+        window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
         SahlUi.applyEdgeToEdge(this, darkBars = true)
         favorites = MediaRepo.getFavorites(this)
 
@@ -1344,6 +1371,7 @@ class ViewerActivity : ComponentActivity() {
                 }
                 videoView = null
                 val currentZv = zoomView
+                currentZv?.animate()?.cancel()
                 zoomView = null
                 boundKey?.let { key ->
                     if (currentVv == null || activeVideoViews[key] === currentVv) {
@@ -1666,26 +1694,29 @@ class ViewerActivity : ComponentActivity() {
                 }
             } else {
                 val zv = ZoomImageView(holder.container.context).apply {
+                    alpha = 0f
                     onSingleTap = { toggleChrome() }
                 }
                 holder.zoomView = zv
                 activeZoomViews[itemKey] = zv
-                val thumb = MediaRepo.getCachedThumbnail(item.id)
-                if (thumb != null) {
-                    zv.setImageBitmap(thumb)
-                }
                 holder.container.addView(zv, FrameLayout.LayoutParams(-1, -1))
                 if (!viewerExecutor.isShutdown) {
                     viewerExecutor.execute {
                         val bmp = MediaRepo.decodeSampledBitmap(this@ViewerActivity, item.uri)
                         runOnUiThread {
-                            if (bmp != null) {
-                                if (holder.container.tag == itemKey && !isFinishing && !isDestroyed) {
+                            if (holder.container.tag == itemKey && !isFinishing && !isDestroyed) {
+                                if (bmp != null) {
                                     holder.ownedBitmap = bmp
                                     zv.setImageBitmap(bmp)
+                                    zv.animate().alpha(1f).setDuration(90L).start()
                                 } else {
-                                    bmp.recycle()
+                                    MediaRepo.getCachedThumbnail(item.id)?.let { thumb ->
+                                        zv.setImageBitmap(thumb)
+                                        zv.alpha = 1f
+                                    }
                                 }
+                            } else {
+                                bmp?.recycle()
                             }
                         }
                     }
