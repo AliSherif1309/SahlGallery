@@ -95,7 +95,7 @@ class ViewerActivity : ComponentActivity() {
     private var sessionUris: ArrayList<Uri> = arrayListOf()
     private val viewerExecutor = Executors.newFixedThreadPool(2)
     private val activeVideoViews = HashMap<String, VideoView>()
-    private val activePlayButtons = HashMap<String, TextView>()
+    private val activePlayButtons = HashMap<String, ImageView>()
     private val activeVideoOverlays = HashMap<String, View>()
     private val activeZoomViews = HashMap<String, ZoomImageView>()
     private var bottomBarHeightPx = 0
@@ -237,7 +237,7 @@ class ViewerActivity : ComponentActivity() {
                 try {
                     if (vv.isPlaying) vv.pause()
                 } catch (_: Exception) { }
-                activePlayButtons[key]?.text = "▶"
+                activePlayButtons[key]?.setImageResource(R.drawable.ic_sahl_play)
             }
         }
     }
@@ -1384,7 +1384,7 @@ class ViewerActivity : ComponentActivity() {
                 try { if (vv.isPlaying) vv.pause() } catch (_: Exception) { }
             }
             holder.boundKey?.let { key ->
-                activePlayButtons[key]?.text = "▶"
+                activePlayButtons[key]?.setImageResource(R.drawable.ic_sahl_play)
             }
             super.onViewDetachedFromWindow(holder)
         }
@@ -1488,60 +1488,107 @@ class ViewerActivity : ComponentActivity() {
                     gravity = Gravity.CENTER
                     setPadding(0, (8 * dp).toInt(), 0, 0)
                 }
-                fun vBtn(lbl: String, accent: Boolean = false, onClick: (TextView) -> Unit): TextView = TextView(ctx).apply {
-                    text = lbl
-                    textSize = 12.5f
-                    SahlUi.applyFont(this, bold = true)
-                    setTextColor(if (accent) FAVORITE_GOLD else Color.WHITE)
-                    gravity = Gravity.CENTER
-                    maxLines = 1
-                    background = SahlUi.ripplePill(
-                        ctx,
-                        fillColor = if (accent) 0xFF0B5D4B.toInt() else 0x2EFFFFFF,
-                        strokeColor = if (accent) FAVORITE_GOLD else 0x40FFFFFF,
-                        radiusDp = 16f,
-                        rippleColor = BAR_RIPPLE_COLOR
-                    )
-                    setPadding((12 * dp).toInt(), (7 * dp).toInt(), (12 * dp).toInt(), (7 * dp).toInt())
-                    layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
-                        val m = (4 * dp).toInt()
-                        marginStart = m
-                        marginEnd = m
+                val pillH = (36 * dp).toInt()
+                val iconSz = (18 * dp).toInt()
+                fun vIconBtn(iconRes: Int, accent: Boolean = false, onClick: (ImageView) -> Unit): Pair<FrameLayout, ImageView> {
+                    val iv = ImageView(ctx).apply {
+                        setImageResource(iconRes)
+                        setColorFilter(if (accent) FAVORITE_GOLD else Color.WHITE)
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        layoutParams = FrameLayout.LayoutParams(iconSz, iconSz, Gravity.CENTER)
                     }
-                    isClickable = true
-                    isFocusable = true
-                    setOnClickListener { onClick(this) }
+                    val box = FrameLayout(ctx).apply {
+                        background = SahlUi.ripplePill(
+                            ctx,
+                            fillColor = if (accent) 0xFF0B5D4B.toInt() else 0x2EFFFFFF,
+                            strokeColor = if (accent) FAVORITE_GOLD else 0x40FFFFFF,
+                            radiusDp = 18f,
+                            rippleColor = BAR_RIPPLE_COLOR
+                        )
+                        layoutParams = LinearLayout.LayoutParams(pillH, pillH).apply {
+                            val m = (4 * dp).toInt()
+                            marginStart = m
+                            marginEnd = m
+                        }
+                        isClickable = true
+                        isFocusable = true
+                        addView(iv)
+                        setOnClickListener { onClick(iv) }
+                    }
+                    return box to iv
                 }
-                val btnPlay = vBtn("▶", accent = true) { b ->
+                fun vTextPill(lbl: String, iconRes: Int? = null, onClick: (TextView) -> Unit): LinearLayout {
+                    val tv = TextView(ctx).apply {
+                        text = lbl
+                        textSize = 12.5f
+                        SahlUi.applyFont(this, bold = true)
+                        setTextColor(Color.WHITE)
+                        gravity = Gravity.CENTER
+                        maxLines = 1
+                    }
+                    return LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER
+                        background = SahlUi.ripplePill(
+                            ctx,
+                            fillColor = 0x2EFFFFFF,
+                            strokeColor = 0x40FFFFFF,
+                            radiusDp = 18f,
+                            rippleColor = BAR_RIPPLE_COLOR
+                        )
+                        setPadding((11 * dp).toInt(), 0, (12 * dp).toInt(), 0)
+                        layoutParams = LinearLayout.LayoutParams(-2, pillH).apply {
+                            val m = (4 * dp).toInt()
+                            marginStart = m
+                            marginEnd = m
+                        }
+                        if (iconRes != null) {
+                            addView(ImageView(ctx).apply {
+                                setImageResource(iconRes)
+                                setColorFilter(Color.WHITE)
+                                scaleType = ImageView.ScaleType.FIT_CENTER
+                                layoutParams = LinearLayout.LayoutParams((16 * dp).toInt(), (16 * dp).toInt()).apply {
+                                    marginEnd = (6 * dp).toInt()
+                                }
+                            })
+                        }
+                        addView(tv)
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener { onClick(tv) }
+                    }
+                }
+                val (btnPlay, btnPlayIcon) = vIconBtn(R.drawable.ic_sahl_play, accent = true) { iv ->
                     if (vv.isPlaying) {
                         vv.pause()
-                        b.text = "▶"
+                        iv.setImageResource(R.drawable.ic_sahl_play)
                     } else {
                         pauseAllVideos(exceptKey = itemKey)
                         vv.start()
-                        b.text = "⏸"
+                        iv.setImageResource(R.drawable.ic_sahl_pause)
                         handler.removeCallbacks(tick)
                         handler.post(tick)
                     }
                 }
-                activePlayButtons[itemKey] = btnPlay
-                val btnMute = vBtn("🔊") { b ->
+                activePlayButtons[itemKey] = btnPlayIcon
+                val (btnMute, _) = vIconBtn(R.drawable.ic_sahl_volume_on) { iv ->
                     isMuted = !isMuted
                     val vol = if (isMuted) 0f else 1f
                     mediaPlayer?.setVolume(vol, vol)
-                    b.text = if (isMuted) "🔇" else "🔊"
+                    iv.setImageResource(if (isMuted) R.drawable.ic_sahl_volume_off else R.drawable.ic_sahl_volume_on)
+                    iv.setColorFilter(if (isMuted) FAVORITE_GOLD else Color.WHITE)
                 }
-                val btnSpeed = vBtn("1×") { b ->
+                val btnSpeed = vTextPill("1×") { tv ->
                     speedIdx = (speedIdx + 1) % speeds.size
                     val sp = speeds[speedIdx]
-                    b.text = "${if (sp == 1f) "1" else sp}×"
+                    tv.text = "${if (sp == 1f) "1" else sp}×"
                     try {
                         mediaPlayer?.let { mp ->
                             mp.playbackParams = mp.playbackParams.setSpeed(sp)
                         }
                     } catch (_: Exception) { }
                 }
-                val btnFrame = vBtn(getString(R.string.video_save_frame)) {
+                val btnFrame = vTextPill(getString(R.string.video_save_frame), R.drawable.ic_sahl_frame) {
                     val posMs = vv.currentPosition.toLong().coerceAtLeast(0L)
                     Thread {
                         val u = VideoTrimmer.saveVideoFrame(this@ViewerActivity, item.uri, posMs)
@@ -1553,9 +1600,9 @@ class ViewerActivity : ComponentActivity() {
                         }
                     }.start()
                 }
-                val btnTrim = vBtn(getString(R.string.video_trim)) {
+                val btnTrim = vTextPill(getString(R.string.video_trim), R.drawable.ic_sahl_trim) {
                     vv.pause()
-                    btnPlay.text = "▶"
+                    btnPlayIcon.setImageResource(R.drawable.ic_sahl_play)
                     showTrimDialog(item, videoDurMs)
                 }
                 ctrlRow.addView(btnPlay)
@@ -1587,11 +1634,11 @@ class ViewerActivity : ComponentActivity() {
                     if (item.id == activeItemId && isResumed) {
                         pauseAllVideos(exceptKey = itemKey)
                         vv.start()
-                        btnPlay.text = "⏸"
+                        btnPlayIcon.setImageResource(R.drawable.ic_sahl_pause)
                         handler.removeCallbacks(tick)
                         handler.post(tick)
                     } else {
-                        btnPlay.text = "▶"
+                        btnPlayIcon.setImageResource(R.drawable.ic_sahl_play)
                     }
                 }
 
