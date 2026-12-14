@@ -96,7 +96,9 @@ class ViewerActivity : ComponentActivity() {
     private val viewerExecutor = Executors.newFixedThreadPool(2)
     private val activeVideoViews = HashMap<String, VideoView>()
     private val activePlayButtons = HashMap<String, TextView>()
+    private val activeVideoOverlays = HashMap<String, View>()
     private val activeZoomViews = HashMap<String, ZoomImageView>()
+    private var bottomBarHeightPx = 0
 
     private val trashLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
@@ -119,6 +121,7 @@ class ViewerActivity : ComponentActivity() {
                     try { vv.stopPlayback() } catch (_: Exception) { }
                 }
                 activePlayButtons.remove(removed.uriString)
+                activeVideoOverlays.remove(removed.uriString)
                 activeZoomViews.remove(removed.uriString)
                 if (items.isEmpty()) {
                     setResult(RESULT_OK)
@@ -278,7 +281,10 @@ class ViewerActivity : ComponentActivity() {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     isDismissDragging = false
-                    dragCanceled = isPointInView(topBar, ev.x, ev.y) || isPointInView(bottomBar, ev.x, ev.y)
+                    val inVideoOverlay = currentItem()?.isVideo == true &&
+                        chromeVisible &&
+                        ev.y >= height - bottomBarHeightPx - SahlUi.dp(context, 116f)
+                    dragCanceled = isPointInView(topBar, ev.x, ev.y) || isPointInView(bottomBar, ev.x, ev.y) || inVideoOverlay
                     downX = ev.x
                     downY = ev.y
                     recycleVelocityTracker()
@@ -585,6 +591,13 @@ class ViewerActivity : ComponentActivity() {
         bottomBar.addView(btnInfo)
         bottomBar.addView(btnDelete)
         root.addView(bottomBar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        bottomBar.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            val h = v.height
+            if (h > 0 && h != bottomBarHeightPx) {
+                bottomBarHeightPx = h
+                updateVideoOverlayMargins()
+            }
+        }
         root.setOnApplyWindowInsetsListener { _, insets ->
             val topIns = insets.getInsets(
                 android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.displayCutout()
@@ -646,6 +659,7 @@ class ViewerActivity : ComponentActivity() {
         }
         activeVideoViews.clear()
         activePlayButtons.clear()
+        activeVideoOverlays.clear()
         activeZoomViews.clear()
         viewerExecutor.shutdownNow()
         super.onDestroy()
@@ -664,14 +678,27 @@ class ViewerActivity : ComponentActivity() {
         btnEdit.visibility = if (item.isVideo) View.GONE else View.VISIBLE
     }
 
+    private fun updateVideoOverlayMargins() {
+        val margin = bottomBarHeightPx.takeIf { it > 0 } ?: SahlUi.dp(this, 108f)
+        activeVideoOverlays.values.forEach { ov ->
+            val lp = ov.layoutParams as? FrameLayout.LayoutParams ?: return@forEach
+            if (lp.bottomMargin != margin) {
+                lp.bottomMargin = margin
+                ov.layoutParams = lp
+            }
+        }
+    }
+
     private fun toggleChrome() {
         chromeVisible = !chromeVisible
         val v = if (chromeVisible) View.VISIBLE else View.GONE
         topBar.visibility = v
         bottomBar.visibility = v
+        activeVideoOverlays.values.forEach { it.visibility = v }
         if (chromeVisible) {
             topBar.alpha = 1f
             bottomBar.alpha = 1f
+            activeVideoOverlays.values.forEach { it.alpha = 1f }
         }
     }
 
@@ -1322,6 +1349,7 @@ class ViewerActivity : ComponentActivity() {
                     if (currentVv == null || activeVideoViews[key] === currentVv) {
                         activeVideoViews.remove(key)
                         activePlayButtons.remove(key)
+                        activeVideoOverlays.remove(key)
                     }
                     if (currentZv == null || activeZoomViews[key] === currentZv) {
                         activeZoomViews.remove(key)
@@ -1401,8 +1429,11 @@ class ViewerActivity : ComponentActivity() {
 
                 val overlay = LinearLayout(ctx).apply {
                     orientation = LinearLayout.VERTICAL
-                    setBackgroundColor(Color.argb(150, 0, 0, 0))
-                    setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt())
+                    setBackgroundColor(Color.argb(195, 10, 16, 14))
+                    setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    visibility = if (chromeVisible) View.VISIBLE else View.GONE
                 }
                 val seekRow = LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -1411,7 +1442,7 @@ class ViewerActivity : ComponentActivity() {
                 val tvCur = TextView(ctx).apply {
                     text = "0:00"
                     textSize = 11.5f
-                    SahlUi.applyFont(this, bold = false)
+                    SahlUi.applyFont(this, bold = true)
                     setTextColor(Color.WHITE)
                 }
                 val tvTotal = TextView(ctx).apply {
@@ -1420,8 +1451,11 @@ class ViewerActivity : ComponentActivity() {
                     SahlUi.applyFont(this, bold = false)
                     setTextColor(Color.LTGRAY)
                 }
+                val goldTint = ColorStateList.valueOf(FAVORITE_GOLD)
                 val sb = SeekBar(ctx).apply {
                     layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                    thumbTintList = goldTint
+                    progressTintList = goldTint
                     setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                         override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
                             if (fromUser) {
@@ -1452,17 +1486,33 @@ class ViewerActivity : ComponentActivity() {
                 val ctrlRow = LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER
-                    setPadding(0, (4 * dp).toInt(), 0, 0)
+                    setPadding(0, (8 * dp).toInt(), 0, 0)
                 }
-                fun vBtn(lbl: String, onClick: (TextView) -> Unit): TextView = TextView(ctx).apply {
+                fun vBtn(lbl: String, accent: Boolean = false, onClick: (TextView) -> Unit): TextView = TextView(ctx).apply {
                     text = lbl
-                    textSize = 12f
+                    textSize = 12.5f
                     SahlUi.applyFont(this, bold = true)
-                    setTextColor(Color.WHITE)
-                    setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+                    setTextColor(if (accent) FAVORITE_GOLD else Color.WHITE)
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    background = SahlUi.ripplePill(
+                        ctx,
+                        fillColor = if (accent) 0xFF0B5D4B.toInt() else 0x2EFFFFFF,
+                        strokeColor = if (accent) FAVORITE_GOLD else 0x40FFFFFF,
+                        radiusDp = 16f,
+                        rippleColor = BAR_RIPPLE_COLOR
+                    )
+                    setPadding((12 * dp).toInt(), (7 * dp).toInt(), (12 * dp).toInt(), (7 * dp).toInt())
+                    layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                        val m = (4 * dp).toInt()
+                        marginStart = m
+                        marginEnd = m
+                    }
+                    isClickable = true
+                    isFocusable = true
                     setOnClickListener { onClick(this) }
                 }
-                val btnPlay = vBtn("▶") { b ->
+                val btnPlay = vBtn("▶", accent = true) { b ->
                     if (vv.isPlaying) {
                         vv.pause()
                         b.text = "▶"
@@ -1491,7 +1541,7 @@ class ViewerActivity : ComponentActivity() {
                         }
                     } catch (_: Exception) { }
                 }
-                val btnFrame = vBtn("📷 ${getString(R.string.video_save_frame)}") {
+                val btnFrame = vBtn(getString(R.string.video_save_frame)) {
                     val posMs = vv.currentPosition.toLong().coerceAtLeast(0L)
                     Thread {
                         val u = VideoTrimmer.saveVideoFrame(this@ViewerActivity, item.uri, posMs)
@@ -1503,7 +1553,7 @@ class ViewerActivity : ComponentActivity() {
                         }
                     }.start()
                 }
-                val btnTrim = vBtn("✂ ${getString(R.string.video_trim)}") {
+                val btnTrim = vBtn(getString(R.string.video_trim)) {
                     vv.pause()
                     btnPlay.text = "▶"
                     showTrimDialog(item, videoDurMs)
@@ -1513,10 +1563,16 @@ class ViewerActivity : ComponentActivity() {
                 ctrlRow.addView(btnSpeed)
                 ctrlRow.addView(btnFrame)
                 ctrlRow.addView(btnTrim)
-                overlay.addView(ctrlRow)
+                val ctrlScroll = android.widget.HorizontalScrollView(ctx).apply {
+                    isHorizontalScrollBarEnabled = false
+                    isFillViewport = true
+                    addView(ctrlRow, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_HORIZONTAL))
+                }
+                overlay.addView(ctrlScroll, LinearLayout.LayoutParams(-1, -2))
 
+                activeVideoOverlays[itemKey] = overlay
                 holder.container.addView(overlay, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
-                    bottomMargin = (68 * dp).toInt()
+                    bottomMargin = bottomBarHeightPx.takeIf { it > 0 } ?: (108 * dp).toInt()
                 })
 
                 vv.setOnPreparedListener { mp ->
