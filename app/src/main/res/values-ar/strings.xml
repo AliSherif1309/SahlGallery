@@ -167,4 +167,21 @@
     <string name="info_gps">الموقع</string>
     <string name="more_options">خيارات إضافية</string>
     <string name="sahl_union_gallery">المعرض</string>
+    <string name="update_section">التحديثات</string>
+    <string name="update_version">الإصدار الحالي: %1$s</string>
+    <string name="update_check_prompt">تحقق من أحدث إصدار على GitHub</string>
+    <string name="update_check">التحقق من التحديثات</string>
+    <string name="update_checking">جارٍ التحقق...</string>
+    <string name="update_current">التطبيق محدّث</string>
+    <string name="update_available">تحديث متاح: %1$s</string>
+    <string name="update_error">تعذّر التحقق من التحديث أو تنزيله. تحقق من الاتصال وحاول مجددًا.</string>
+    <string name="update_auto">التحقق التلقائي من التحديثات</string>
+    <string name="update_on">مفعّل</string>
+    <string name="update_off">متوقف</string>
+    <string name="update_later">لاحقًا</string>
+    <string name="update_now">حدّث الآن</string>
+    <string name="update_downloading">جارٍ تنزيل التحديث...</string>
+    <string name="update_progress">جارٍ التنزيل: %1$d%%</string>
+    <string name="update_open_browser">يمكنك فتح صفحة الإصدار وتنزيله من هناك.</string>
+    <string name="update_browser">فتح صفحة الإصدار</string>
 </resources>

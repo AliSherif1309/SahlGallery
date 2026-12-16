@@ -158,11 +158,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private lateinit var updates: AppUpdates
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
         SahlUi.applyEdgeToEdge(this)
-        Updater.scheduleDaily(this)
+        Updater.clean(this)
+        updates = AppUpdates(this)
 
         val act = intent?.action
         isPickMode = act == Intent.ACTION_PICK || act == Intent.ACTION_GET_CONTENT
@@ -212,6 +215,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        updates.onResume()
+        updates.check(false)
         val newCols = getSharedPreferences("sahl_gallery_prefs", MODE_PRIVATE).getInt("grid_cols", gridCols).coerceIn(2, 5)
         if (newCols != gridCols) {
             gridCols = newCols
@@ -223,6 +228,11 @@ class MainActivity : ComponentActivity() {
         if (hasMediaPermission()) {
             reloadMedia()
         }
+    }
+
+    override fun onPause() {
+        updates.onPause()
+        super.onPause()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

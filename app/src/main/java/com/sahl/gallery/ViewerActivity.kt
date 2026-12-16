@@ -93,7 +93,14 @@ class ViewerActivity : ComponentActivity() {
     private var savedBucket: String? = null
     private var isCameraRoll: Boolean = false
     private var sessionUris: ArrayList<Uri> = arrayListOf()
-    private val viewerExecutor = Executors.newFixedThreadPool(2)
+    private val viewerExecutor = Executors.newFixedThreadPool(3)
+    private val decodeLock = Any()
+    private val inFlightDecodes = HashMap<String, MutableList<(Bitmap?) -> Unit>>()
+    private val viewerMaxPixels: Long by lazy {
+        val dm = resources.displayMetrics
+        val area = dm.widthPixels.toLong() * dm.heightPixels.toLong()
+        (area * 4L).coerceIn(4_000_000L, 12_000_000L)
+    }
     private val activeVideoViews = HashMap<String, VideoView>()
     private val activePlayButtons = HashMap<String, ImageView>()
     private val activeVideoOverlays = HashMap<String, View>()
@@ -212,6 +219,75 @@ class ViewerActivity : ComponentActivity() {
                 activeItemId = items.getOrNull(idx)?.id
                 pager.setCurrentItem(idx, false)
                 updateHeader()
+                prefetchAround(idx)
+            }
+        }
+    }
+
+    private fun loadViewerBitmapAsync(item: MediaItem, onReady: ((Bitmap?) -> Unit)? = null) {
+        if (item.isVideo) {
+            onReady?.invoke(null)
+            return
+        }
+        val key = item.uriString
+        MediaRepo.getCachedViewerBitmap(key)?.let { cached ->
+            onReady?.invoke(cached)
+            return
+        }
+        if (viewerExecutor.isShutdown) {
+            onReady?.invoke(null)
+            return
+        }
+        var shouldStart = false
+        synchronized(decodeLock) {
+            val existing = inFlightDecodes[key]
+            if (existing != null) {
+                if (onReady != null) existing.add(onReady)
+            } else {
+                val waiters = ArrayList<(Bitmap?) -> Unit>(2)
+                if (onReady != null) waiters.add(onReady)
+                inFlightDecodes[key] = waiters
+                shouldStart = true
+            }
+        }
+        if (!shouldStart) return
+
+        val appCtx = applicationContext
+        val maxPx = viewerMaxPixels
+        viewerExecutor.execute {
+            val decoded = MediaRepo.decodeSampledBitmap(appCtx, item.uri, maxPx)
+            if (decoded != null) {
+                MediaRepo.putCachedViewerBitmap(key, decoded)
+            }
+            val waiters = synchronized(decodeLock) {
+                inFlightDecodes.remove(key).orEmpty()
+            }
+            if (waiters.isNotEmpty()) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    waiters.forEach { it(decoded) }
+                }
+            }
+        }
+    }
+
+    private fun prefetchAround(position: Int) {
+        if (viewerExecutor.isShutdown || items.isEmpty()) return
+        val appCtx = applicationContext
+        for (offset in intArrayOf(0, 1, -1)) {
+            val idx = position + offset
+            val item = items.getOrNull(idx) ?: continue
+            if (!item.isVideo) {
+                loadViewerBitmapAsync(item, onReady = null)
+            } else if (MediaRepo.getCachedThumbnail(item.id) == null) {
+                viewerExecutor.execute { MediaRepo.preloadThumbnail(appCtx, item) }
+            }
+        }
+        for (offset in intArrayOf(2, -2)) {
+            val idx = position + offset
+            val item = items.getOrNull(idx) ?: continue
+            if (MediaRepo.getCachedThumbnail(item.id) == null) {
+                viewerExecutor.execute { MediaRepo.preloadThumbnail(appCtx, item) }
             }
         }
     }
@@ -494,6 +570,7 @@ class ViewerActivity : ComponentActivity() {
                     activeItemId = activeItem?.id
                     updateHeader()
                     pauseAllVideos(exceptKey = activeItem?.uriString)
+                    prefetchAround(position)
                 }
 
                 override fun onPageScrollStateChanged(state: Int) {
@@ -652,6 +729,7 @@ class ViewerActivity : ComponentActivity() {
 
         setContentView(root)
         updateHeader()
+        prefetchAround(clampedInitialIndex)
 
         asyncLoadTarget?.let { uri ->
             loadExternalContextAsync(uri, asyncFallbackMime, isCameraRoll, sessionUris, asyncBucket)
@@ -688,6 +766,9 @@ class ViewerActivity : ComponentActivity() {
         activePlayButtons.clear()
         activeVideoOverlays.clear()
         activeZoomViews.clear()
+        synchronized(decodeLock) {
+            inFlightDecodes.clear()
+        }
         viewerExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -1355,7 +1436,7 @@ class ViewerActivity : ComponentActivity() {
 
     inner class ViewerAdapter : RecyclerView.Adapter<ViewerAdapter.VH>() {
         inner class VH(val container: FrameLayout) : RecyclerView.ViewHolder(container) {
-            var ownedBitmap: Bitmap? = null
+            var hasFullBitmap: Boolean = false
             var boundKey: String? = null
             var videoView: VideoView? = null
             var zoomView: ZoomImageView? = null
@@ -1372,7 +1453,9 @@ class ViewerActivity : ComponentActivity() {
                 videoView = null
                 val currentZv = zoomView
                 currentZv?.animate()?.cancel()
+                currentZv?.setImageDrawable(null)
                 zoomView = null
+                hasFullBitmap = false
                 boundKey?.let { key ->
                     if (currentVv == null || activeVideoViews[key] === currentVv) {
                         activeVideoViews.remove(key)
@@ -1385,10 +1468,6 @@ class ViewerActivity : ComponentActivity() {
                     boundKey = null
                 }
                 container.removeAllViews()
-                ownedBitmap?.let { bmp ->
-                    if (!bmp.isRecycled) bmp.recycle()
-                }
-                ownedBitmap = null
             }
         }
 
@@ -1441,6 +1520,18 @@ class ViewerActivity : ComponentActivity() {
                 holder.videoView = vv
                 activeVideoViews[itemKey] = vv
                 holder.container.addView(vv, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+
+                val videoThumb = ImageView(ctx).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    setBackgroundColor(Color.TRANSPARENT)
+                    val cachedThumb = MediaRepo.getCachedThumbnail(item.id)
+                    if (cachedThumb != null) {
+                        setImageBitmap(cachedThumb)
+                    } else {
+                        visibility = View.GONE
+                    }
+                }
+                holder.container.addView(videoThumb, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
 
                 val seekToast = TextView(ctx).apply {
                     visibility = View.GONE
@@ -1593,6 +1684,7 @@ class ViewerActivity : ComponentActivity() {
                     } else {
                         pauseAllVideos(exceptKey = itemKey)
                         vv.start()
+                        videoThumb.visibility = View.GONE
                         iv.setImageResource(R.drawable.ic_sahl_pause)
                         handler.removeCallbacks(tick)
                         handler.post(tick)
@@ -1653,6 +1745,12 @@ class ViewerActivity : ComponentActivity() {
                 vv.setOnPreparedListener { mp ->
                     mediaPlayer = mp
                     mp.isLooping = true
+                    mp.setOnInfoListener { _, what, _ ->
+                        if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                            videoThumb.visibility = View.GONE
+                        }
+                        false
+                    }
                     videoDurMs = mp.duration.toLong().coerceAtLeast(1000L)
                     sb.max = videoDurMs.toInt()
                     tvTotal.text = MediaRepo.formatDuration(videoDurMs)
@@ -1662,6 +1760,7 @@ class ViewerActivity : ComponentActivity() {
                     if (item.id == activeItemId && isResumed) {
                         pauseAllVideos(exceptKey = itemKey)
                         vv.start()
+                        videoThumb.visibility = View.GONE
                         btnPlayIcon.setImageResource(R.drawable.ic_sahl_pause)
                         handler.removeCallbacks(tick)
                         handler.post(tick)
@@ -1694,29 +1793,45 @@ class ViewerActivity : ComponentActivity() {
                 }
             } else {
                 val zv = ZoomImageView(holder.container.context).apply {
-                    alpha = 0f
+                    alpha = 1f
                     onSingleTap = { toggleChrome() }
                 }
                 holder.zoomView = zv
                 activeZoomViews[itemKey] = zv
                 holder.container.addView(zv, FrameLayout.LayoutParams(-1, -1))
-                if (!viewerExecutor.isShutdown) {
-                    viewerExecutor.execute {
-                        val bmp = MediaRepo.decodeSampledBitmap(this@ViewerActivity, item.uri)
-                        runOnUiThread {
-                            if (holder.container.tag == itemKey && !isFinishing && !isDestroyed) {
-                                if (bmp != null) {
-                                    holder.ownedBitmap = bmp
-                                    zv.setImageBitmap(bmp)
-                                    zv.animate().alpha(1f).setDuration(90L).start()
-                                } else {
-                                    MediaRepo.getCachedThumbnail(item.id)?.let { thumb ->
-                                        zv.setImageBitmap(thumb)
-                                        zv.alpha = 1f
-                                    }
+
+                val cachedFull = MediaRepo.getCachedViewerBitmap(itemKey)
+                if (cachedFull != null) {
+                    holder.hasFullBitmap = true
+                    zv.setImageBitmap(cachedFull)
+                } else {
+                    val cachedThumb = MediaRepo.getCachedThumbnail(item.id)
+                    if (cachedThumb != null) {
+                        zv.setImageBitmap(cachedThumb)
+                    } else {
+                        zv.setBackgroundColor(SahlUi.thumbPlaceholder(holder.container.context))
+                        MediaRepo.loadThumbnailAsync(this@ViewerActivity, item) { _, thumb ->
+                            if (thumb == null) return@loadThumbnailAsync
+                            runOnUiThread {
+                                if (holder.container.tag == itemKey && !holder.hasFullBitmap && !isFinishing && !isDestroyed) {
+                                    zv.setBackgroundColor(Color.TRANSPARENT)
+                                    zv.setImageBitmap(thumb)
                                 }
-                            } else {
-                                bmp?.recycle()
+                            }
+                        }
+                    }
+
+                    loadViewerBitmapAsync(item) { bmp ->
+                        if (holder.container.tag == itemKey && !isFinishing && !isDestroyed) {
+                            if (bmp != null) {
+                                holder.hasFullBitmap = true
+                                zv.setBackgroundColor(Color.TRANSPARENT)
+                                zv.setImageBitmap(bmp)
+                            } else if (zv.drawable == null) {
+                                MediaRepo.getCachedThumbnail(item.id)?.let { thumb ->
+                                    zv.setBackgroundColor(Color.TRANSPARENT)
+                                    zv.setImageBitmap(thumb)
+                                }
                             }
                         }
                     }

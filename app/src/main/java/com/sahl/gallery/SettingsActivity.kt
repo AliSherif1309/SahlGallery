@@ -24,6 +24,7 @@ class SettingsActivity : Activity() {
         private const val MAX_BACKUP_BYTES = 1024 * 1024
     }
 
+    private lateinit var updates: AppUpdates
     private var healthSheet: SetupHealthSheet? = null
     private var lastPermRequestAt = 0L
 
@@ -31,6 +32,7 @@ class SettingsActivity : Activity() {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
         SahlUi.applyEdgeToEdge(this)
+        updates = AppUpdates(this)
 
         val sp = getSharedPreferences(GalleryBackup.PREFS_NAME, MODE_PRIVATE)
         val bg = SahlUi.bg(this)
@@ -183,50 +185,48 @@ class SettingsActivity : Activity() {
         content.addView(toolsCard)
 
         // Updates Card
-        content.addView(SahlUi.sectionHeader(this, getString(R.string.settings_section_updates)))
+        content.addView(SahlUi.sectionHeader(this, getString(R.string.update_section)))
         val updatesCard = SahlUi.borderedCard(this)
+        updatesCard.addView(TextView(this).apply {
+            text = getString(R.string.update_version, BuildConfig.VERSION_NAME)
+            textSize = 13f
+            SahlUi.applyFont(this)
+            setTextColor(textSecondary)
+            setPadding(0, (10 * dp).toInt(), 0, (4 * dp).toInt())
+        })
         val updateRow = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, (14 * dp).toInt(), 0, (14 * dp).toInt())
+            setPadding(0, (10 * dp).toInt(), 0, (12 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { updates.check(true) }
         }
         updateRow.addView(TextView(this).apply {
-            text = Updater.checkText(this@SettingsActivity)
+            text = getString(R.string.update_check)
             textSize = 15.5f
             SahlUi.applyFont(this)
             setTextColor(textPrimary)
         })
-        val updateSub = TextView(this).apply {
-            text = getString(R.string.version_label, BuildConfig.VERSION_NAME)
+        val updateStatus = TextView(this).apply {
+            text = getString(R.string.update_check_prompt)
             textSize = 13f
             SahlUi.applyFont(this)
             setTextColor(textSecondary)
             setPadding(0, (2 * dp).toInt(), 0, 0)
         }
-        updateRow.addView(updateSub)
-        updateRow.setOnClickListener {
-            updateSub.text = Updater.checkingText(this)
-            Thread {
-                val rel = Updater.fetchNewer()
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    if (rel != null) {
-                        updateSub.text = Updater.availableText(this, rel)
-                        SahlUi.sahlAlertDialog(
-                            c = this,
-                            title = Updater.availableText(this, rel),
-                            message = rel.notes.ifBlank { Updater.updateNowText(this) },
-                            positiveLabel = Updater.updateNowText(this),
-                            onPositive = { Updater.downloadAndInstall(this, rel) },
-                            negativeLabel = getString(android.R.string.cancel)
-                        )
-                    } else {
-                        updateSub.text = Updater.upToDateText(this)
-                        Toast.makeText(this, Updater.upToDateText(this), Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }.start()
-        }
+        updateRow.addView(updateStatus)
+        updates.onStatus = { updateStatus.text = it }
         updatesCard.addView(updateRow)
+        updatesCard.addView(SahlUi.divider(this))
+        updatesCard.addView(
+            SahlUi.toggleRow(
+                c = this,
+                title = getString(R.string.update_auto),
+                initialChecked = Updater.automatic(this)
+            ) { checked ->
+                Updater.setAutomatic(this, checked)
+            }
+        )
         content.addView(updatesCard)
 
         // Sahl Union Card
@@ -241,10 +241,16 @@ class SettingsActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        updates.onResume()
         val sheet = healthSheet
         if (sheet != null && sheet.dialog.isShowing) {
             sheet.refresh()
         }
+    }
+
+    override fun onPause() {
+        updates.onPause()
+        super.onPause()
     }
 
     override fun onDestroy() {
