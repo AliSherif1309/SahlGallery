@@ -80,9 +80,26 @@ object MediaRepo {
     ) {
         override fun sizeOf(key: Long, value: Bitmap): Int = value.byteCount / 1024
     }
+    private val viewerCache = object : LruCache<String, Bitmap>(
+        (Runtime.getRuntime().maxMemory() / 1024 / 6).toInt().coerceIn(16384, 98304)
+    ) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
 
     fun clearCache() {
         thumbCache.evictAll()
+        viewerCache.evictAll()
+    }
+
+    fun getCachedViewerBitmap(key: String): Bitmap? {
+        val cached = viewerCache.get(key)
+        return if (cached != null && !cached.isRecycled) cached else null
+    }
+
+    fun putCachedViewerBitmap(key: String, bitmap: Bitmap) {
+        if (!bitmap.isRecycled) {
+            viewerCache.put(key, bitmap)
+        }
     }
 
     fun resolveEffectiveDateSec(dateTakenMs: Long, dateAddedSec: Long): Long =
