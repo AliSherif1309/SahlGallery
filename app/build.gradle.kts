@@ -11,7 +11,8 @@ android {
         applicationId = "com.sahl.gallery"
         minSdk = 30
         targetSdk = 35
-        val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+        // Default strictly above latest GitHub Release (v1.79 -> v1.80)
+        val run = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 80).coerceAtLeast(80)
         versionCode = run
         versionName = "1.$run"
     }
@@ -29,7 +30,7 @@ android {
     buildTypes {
         getByName("release") {
             isMinifyEnabled = false
-            signingConfig = if (ks != null) signingConfigs.getByName("sahl") else signingConfigs.getByName("debug")
+            if (ks != null) signingConfig = signingConfigs.getByName("sahl")
         }
     }
 
