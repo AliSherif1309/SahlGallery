@@ -4,10 +4,12 @@ import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -66,27 +68,49 @@ class SettingsActivity : Activity() {
             setPadding((16 * dp).toInt(), (4 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt())
         }
 
-        fun actionRow(title: String, subtitle: String, accentSub: Boolean = false, onClick: () -> Unit): LinearLayout {
+        fun leadingBadge(iconRes: Int, tint: Int = accent): ImageView = ImageView(this).apply {
+            setImageResource(iconRes)
+            setColorFilter(tint)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(SahlUi.tonal(this@SettingsActivity))
+            }
+            val p = (8 * dp).toInt()
+            setPadding(p, p, p, p)
+            layoutParams = LinearLayout.LayoutParams((36 * dp).toInt(), (36 * dp).toInt()).apply {
+                marginEnd = (12 * dp).toInt()
+            }
+        }
+
+        fun actionRow(iconRes: Int, title: String, subtitle: String, accentSub: Boolean = false, onClick: () -> Unit): LinearLayout {
             return LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 background = SahlUi.ripplePill(this@SettingsActivity, android.graphics.Color.TRANSPARENT, radiusDp = 12f)
-                setPadding((8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt())
+                setPadding((8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt())
                 isClickable = true
                 isFocusable = true
                 setOnClickListener { onClick() }
-                addView(TextView(this@SettingsActivity).apply {
+                addView(leadingBadge(iconRes))
+                val textCol = LinearLayout(this@SettingsActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                }
+                textCol.addView(TextView(this@SettingsActivity).apply {
                     text = title
                     textSize = 15.5f
                     SahlUi.applyFont(this)
                     setTextColor(textPrimary)
                 })
-                addView(TextView(this@SettingsActivity).apply {
+                textCol.addView(TextView(this@SettingsActivity).apply {
                     text = subtitle
                     textSize = 13f
                     SahlUi.applyFont(this, bold = accentSub)
                     setTextColor(if (accentSub) accent else textSecondary)
                     setPadding(0, (2 * dp).toInt(), 0, 0)
                 })
+                addView(textCol)
             }
         }
 
@@ -95,11 +119,16 @@ class SettingsActivity : Activity() {
         val displayCard = SahlUi.borderedCard(this)
 
         val colRow = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             background = SahlUi.ripplePill(this@SettingsActivity, android.graphics.Color.TRANSPARENT, radiusDp = 12f)
-            setPadding((8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt())
+            setPadding((8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt())
             isClickable = true
             isFocusable = true
+        }
+        val colTextCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
         val colTitle = TextView(this).apply {
             text = getString(R.string.setting_columns)
@@ -114,8 +143,10 @@ class SettingsActivity : Activity() {
             setTextColor(accent)
             setPadding(0, (2 * dp).toInt(), 0, 0)
         }
-        colRow.addView(colTitle)
-        colRow.addView(colVal)
+        colTextCol.addView(colTitle)
+        colTextCol.addView(colVal)
+        colRow.addView(leadingBadge(R.drawable.ic_sahl_frame))
+        colRow.addView(colTextCol)
         colRow.setOnClickListener {
             val opts = listOf("2", "3", "4", "5")
             val cur = (sp.getInt("grid_cols", 3) - 2).coerceIn(0, opts.lastIndex)
@@ -142,6 +173,7 @@ class SettingsActivity : Activity() {
         content.addView(SahlUi.sectionHeader(this, getString(R.string.settings_section_privacy)))
         val privacyCard = SahlUi.borderedCard(this)
         privacyCard.addView(actionRow(
+            iconRes = R.drawable.ic_sahl_vault,
             title = getString(R.string.vault_title),
             subtitle = getString(R.string.vault_unlock),
             accentSub = true
@@ -154,6 +186,7 @@ class SettingsActivity : Activity() {
         content.addView(SahlUi.sectionHeader(this, Updater.tr(this, "Setup & Backup", "الإعداد والنسخ الاحتياطي")))
         val toolsCard = SahlUi.borderedCard(this)
         toolsCard.addView(actionRow(
+            iconRes = R.drawable.ic_sahl_settings,
             title = Updater.tr(this, "Setup & Permissions", "الإعداد والأذونات"),
             subtitle = Updater.tr(
                 this,
@@ -166,6 +199,7 @@ class SettingsActivity : Activity() {
         })
         toolsCard.addView(SahlUi.divider(this))
         toolsCard.addView(actionRow(
+            iconRes = R.drawable.ic_sahl_send,
             title = Updater.tr(this, "Export Settings (JSON)", "تصدير الإعدادات (JSON)"),
             subtitle = Updater.tr(
                 this,
@@ -177,6 +211,7 @@ class SettingsActivity : Activity() {
         })
         toolsCard.addView(SahlUi.divider(this))
         toolsCard.addView(actionRow(
+            iconRes = R.drawable.ic_sahl_download,
             title = Updater.tr(this, "Import Settings (JSON)", "استيراد الإعدادات (JSON)"),
             subtitle = Updater.tr(
                 this,
@@ -196,17 +231,22 @@ class SettingsActivity : Activity() {
             textSize = 13f
             SahlUi.applyFont(this)
             setTextColor(textSecondary)
-            setPadding(0, (10 * dp).toInt(), 0, (4 * dp).toInt())
+            setPadding((8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
         })
         val updateRow = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             background = SahlUi.ripplePill(this@SettingsActivity, android.graphics.Color.TRANSPARENT, radiusDp = 12f)
             setPadding((8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt())
             isClickable = true
             isFocusable = true
             setOnClickListener { updates.check(true) }
         }
-        updateRow.addView(TextView(this).apply {
+        val updateTextCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        updateTextCol.addView(TextView(this).apply {
             text = getString(R.string.update_check)
             textSize = 15.5f
             SahlUi.applyFont(this)
@@ -219,7 +259,9 @@ class SettingsActivity : Activity() {
             setTextColor(textSecondary)
             setPadding(0, (2 * dp).toInt(), 0, 0)
         }
-        updateRow.addView(updateStatus)
+        updateTextCol.addView(updateStatus)
+        updateRow.addView(leadingBadge(R.drawable.ic_sahl_refresh))
+        updateRow.addView(updateTextCol)
         updates.onStatus = { updateStatus.text = it }
         updatesCard.addView(updateRow)
         updatesCard.addView(SahlUi.divider(this))

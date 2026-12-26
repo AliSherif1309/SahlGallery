@@ -193,4 +193,8 @@
     <string name="action_close">Close</string>
     <string name="vault_lock_required">Set a device screen lock (PIN, pattern, password, or biometrics) to use Private Vault</string>
     <string name="vault_auth_required">Authentication required to open Private Vault</string>
+    <string name="vault_restore_failed">Restore failed. File kept safely in Vault.</string>
+    <string name="vault_video_error">Cannot play this video</string>
+    <string name="trash_empty_hint">Deleted photos and videos stay here for 30 days before permanent removal.</string>
+    <string name="cleanup_clean_hint">No duplicates, blurry shots, or large clutter found.</string>
 </resources>

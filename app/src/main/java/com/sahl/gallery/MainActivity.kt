@@ -1413,8 +1413,28 @@ class MainActivity : ComponentActivity() {
         }
 
         inner class HeaderVH(val row: LinearLayout, val tv: TextView, val countTv: TextView) : RecyclerView.ViewHolder(row)
-        inner class MemoriesVH(val card: LinearLayout, val img: ImageView, val title: TextView, val sub: TextView, val close: ImageView) : RecyclerView.ViewHolder(card)
-        inner class ItemVH(val box: FrameLayout, val img: ImageView, val badge: LinearLayout, val badgeText: TextView, val favIcon: ImageView, val check: TextView) : RecyclerView.ViewHolder(box)
+        inner class MemoriesVH(val card: LinearLayout, val img: ImageView, val title: TextView, val sub: TextView, val close: ImageView) : RecyclerView.ViewHolder(card) {
+            var thumbReq: MediaRepo.ThumbnailRequest? = null
+        }
+        inner class ItemVH(val box: FrameLayout, val img: ImageView, val badge: LinearLayout, val badgeText: TextView, val favIcon: ImageView, val check: TextView) : RecyclerView.ViewHolder(box) {
+            var thumbReq: MediaRepo.ThumbnailRequest? = null
+        }
+
+        override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
+            when (holder) {
+                is ItemVH -> {
+                    holder.thumbReq?.cancel()
+                    holder.thumbReq = null
+                    holder.img.tag = null
+                }
+                is MemoriesVH -> {
+                    holder.thumbReq?.cancel()
+                    holder.thumbReq = null
+                    holder.img.tag = null
+                }
+            }
+            super.onViewRecycled(holder)
+        }
 
         override fun getItemViewType(position: Int): Int = when (timelineEntries[position]) {
             is TimelineEntry.Memories -> TYPE_MEMORIES
@@ -1591,8 +1611,10 @@ class MainActivity : ComponentActivity() {
                 holder.title.text = getString(R.string.on_this_day)
                 holder.sub.text = "${entry.yearsAgoText} · ${getString(R.string.items_count, entry.items.size)}"
                 val cover = entry.items.first()
+                holder.thumbReq?.cancel()
+                holder.thumbReq = null
                 holder.img.tag = cover.id
-                MediaRepo.loadThumbnailAsync(this@MainActivity, cover) { id, bmp ->
+                holder.thumbReq = MediaRepo.loadThumbnailAsync(this@MainActivity, cover) { id, bmp ->
                     if (holder.img.tag == id && bmp != null) holder.img.post { holder.img.setImageBitmap(bmp) }
                 }
                 holder.card.setOnClickListener {
@@ -1622,13 +1644,15 @@ class MainActivity : ComponentActivity() {
                     holder.box.layoutParams = lp
                 }
                 val item = entry.media
+                holder.thumbReq?.cancel()
+                holder.thumbReq = null
                 holder.img.tag = item.id
                 val cached = MediaRepo.getCachedThumbnail(item.id)
                 if (cached != null) {
                     holder.img.setImageBitmap(cached)
                 } else {
                     holder.img.setImageBitmap(null)
-                    MediaRepo.loadThumbnailAsync(this@MainActivity, item) { id, bmp ->
+                    holder.thumbReq = MediaRepo.loadThumbnailAsync(this@MainActivity, item) { id, bmp ->
                         if (holder.img.tag == id && bmp != null) {
                             holder.img.post {
                                 if (holder.img.tag == id) holder.img.setImageBitmap(bmp)
@@ -1692,7 +1716,16 @@ class MainActivity : ComponentActivity() {
             val pinBadge: ImageView,
             val title: TextView,
             val count: TextView
-        ) : RecyclerView.ViewHolder(card)
+        ) : RecyclerView.ViewHolder(card) {
+            var thumbReq: MediaRepo.ThumbnailRequest? = null
+        }
+
+        override fun onViewRecycled(holder: VH) {
+            holder.thumbReq?.cancel()
+            holder.thumbReq = null
+            holder.img.tag = null
+            super.onViewRecycled(holder)
+        }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
             val c = parent.context
@@ -1776,6 +1809,8 @@ class MainActivity : ComponentActivity() {
             holder.pinBadge.visibility = if (model.type == AlbumType.FOLDER && model.isPinned) View.VISIBLE else View.GONE
 
             val cover = model.coverItem
+            holder.thumbReq?.cancel()
+            holder.thumbReq = null
             if (cover != null) {
                 holder.placeholderIcon.visibility = View.GONE
                 holder.coverWrap.setBackgroundColor(SahlUi.thumbPlaceholder(this@MainActivity))
@@ -1786,7 +1821,7 @@ class MainActivity : ComponentActivity() {
                     holder.img.setImageBitmap(cached)
                 } else {
                     holder.img.setImageBitmap(null)
-                    MediaRepo.loadThumbnailAsync(this@MainActivity, cover) { id, bmp ->
+                    holder.thumbReq = MediaRepo.loadThumbnailAsync(this@MainActivity, cover) { id, bmp ->
                         if (holder.img.tag == id && bmp != null) {
                             holder.img.post { if (holder.img.tag == id) holder.img.setImageBitmap(bmp) }
                         }

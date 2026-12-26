@@ -1,15 +1,22 @@
 package com.sahl.gallery
 
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.provider.MediaStore
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.widget.CheckBox
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.IntentSenderRequest
@@ -22,12 +29,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 class CleanupActivity : ComponentActivity() {
     private sealed class CleanupRow {
         data class Header(val title: String) : CleanupRow()
-        data class Item(val media: MediaItem, val tag: String) : CleanupRow()
+        data class Item(val media: MediaItem, val tag: String, val isKeepHint: Boolean = false) : CleanupRow()
     }
 
     private val selectedItems = LinkedHashMap<Long, MediaItem>()
     private var rows: List<CleanupRow> = emptyList()
+    private var previewItems: List<MediaItem> = emptyList()
     private lateinit var statusText: TextView
+    private lateinit var scanProgress: ProgressBar
+    private lateinit var btnSelectAll: ImageView
+    private lateinit var emptyContainer: LinearLayout
     private lateinit var recycler: RecyclerView
     private lateinit var btnTrash: TextView
 
@@ -75,6 +86,12 @@ class CleanupActivity : ComponentActivity() {
             setTextColor(textPrimary)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         })
+        btnSelectAll = SahlUi.iconButton(this, R.drawable.ic_sahl_check_all, textPrimary, getString(R.string.select_all)) {
+            toggleSelectAll()
+        }.apply {
+            visibility = View.GONE
+        }
+        header.addView(btnSelectAll)
         root.addView(header)
 
         statusText = TextView(this).apply {
@@ -82,9 +99,57 @@ class CleanupActivity : ComponentActivity() {
             textSize = 14f
             SahlUi.applyFont(this, bold = true)
             setTextColor(accent)
-            setPadding((16 * dp).toInt(), (4 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
+            setPadding((16 * dp).toInt(), (4 * dp).toInt(), (16 * dp).toInt(), (6 * dp).toInt())
         }
         root.addView(statusText)
+
+        scanProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            progressTintList = ColorStateList.valueOf(accent)
+            indeterminateTintList = ColorStateList.valueOf(SahlUi.gold(this@CleanupActivity))
+            progressBackgroundTintList = ColorStateList.valueOf(SahlUi.line(this@CleanupActivity))
+            layoutParams = LinearLayout.LayoutParams(-1, (4 * dp).toInt()).apply {
+                setMargins((16 * dp).toInt(), 0, (16 * dp).toInt(), (8 * dp).toInt())
+            }
+        }
+        root.addView(scanProgress)
+
+        emptyContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding((32 * dp).toInt(), (48 * dp).toInt(), (32 * dp).toInt(), (48 * dp).toInt())
+        }
+        emptyContainer.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_sahl_cleaner)
+            setColorFilter(accent)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(SahlUi.tonal(this@CleanupActivity))
+                setStroke((1 * dp).toInt().coerceAtLeast(1), SahlUi.line(this@CleanupActivity))
+            }
+            val p = (18 * dp).toInt()
+            setPadding(p, p, p, p)
+            layoutParams = LinearLayout.LayoutParams((72 * dp).toInt(), (72 * dp).toInt()).apply {
+                bottomMargin = (14 * dp).toInt()
+            }
+        })
+        emptyContainer.addView(TextView(this).apply {
+            text = getString(R.string.cleanup_clean)
+            textSize = 16.5f
+            SahlUi.applyFont(this, bold = true)
+            setTextColor(textPrimary)
+            gravity = Gravity.CENTER
+        })
+        emptyContainer.addView(TextView(this).apply {
+            text = getString(R.string.cleanup_clean_hint)
+            textSize = 13f
+            SahlUi.applyFont(this)
+            setTextColor(SahlUi.sub(this@CleanupActivity))
+            gravity = Gravity.CENTER
+            setPadding(0, (6 * dp).toInt(), 0, 0)
+        })
 
         recycler = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@CleanupActivity)
@@ -92,7 +157,10 @@ class CleanupActivity : ComponentActivity() {
             setPadding((16 * dp).toInt(), (4 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt())
             clipToPadding = false
         }
-        root.addView(recycler, LinearLayout.LayoutParams(-1, 0, 1f))
+        val listWrap = FrameLayout(this)
+        listWrap.addView(recycler, FrameLayout.LayoutParams(-1, -1))
+        listWrap.addView(emptyContainer, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+        root.addView(listWrap, LinearLayout.LayoutParams(-1, 0, 1f))
 
         btnTrash = SahlUi.pillButton(this, getString(R.string.action_delete), filled = true, danger = true) {
             trashSelected()
@@ -121,7 +189,12 @@ class CleanupActivity : ComponentActivity() {
         activeScanCancel = cancelToken
 
         statusText.text = getString(R.string.cleanup_scanning)
+        scanProgress.visibility = View.VISIBLE
+        scanProgress.isIndeterminate = true
+        emptyContainer.visibility = View.GONE
+        btnSelectAll.visibility = View.GONE
         rows = emptyList()
+        previewItems = emptyList()
         recycler.adapter?.notifyDataSetChanged()
         btnTrash.visibility = View.GONE
 
@@ -136,6 +209,11 @@ class CleanupActivity : ComponentActivity() {
                     runOnUiThread {
                         if (!cancelToken.get() && !destroyed.get()) {
                             statusText.text = getString(R.string.cleanup_scanning_progress, done, total)
+                            if (total > 0) {
+                                scanProgress.isIndeterminate = false
+                                scanProgress.max = total
+                                scanProgress.progress = done.coerceIn(0, total)
+                            }
                         }
                     }
                 }
@@ -155,7 +233,7 @@ class CleanupActivity : ComponentActivity() {
                         } else {
                             getString(R.string.cleanup_duplicate_num, gIdx + 1)
                         }
-                        builtRows.add(CleanupRow.Item(item, label))
+                        builtRows.add(CleanupRow.Item(item, label, isKeepHint = idx == 0))
                     }
                 }
             }
@@ -177,6 +255,7 @@ class CleanupActivity : ComponentActivity() {
 
             runOnUiThread {
                 if (cancelToken.get() || destroyed.get() || isFinishing || isDestroyed) return@runOnUiThread
+                scanProgress.visibility = View.GONE
                 selectedItems.clear()
                 for (g in result.duplicateGroups) {
                     for (idx in 1 until g.size) {
@@ -184,15 +263,37 @@ class CleanupActivity : ComponentActivity() {
                     }
                 }
                 rows = builtRows
+                previewItems = builtRows.mapNotNull { (it as? CleanupRow.Item)?.media }.distinctBy { it.id }
                 recycler.adapter?.notifyDataSetChanged()
                 if (builtRows.isEmpty()) {
                     statusText.text = getString(R.string.cleanup_clean)
+                    emptyContainer.visibility = View.VISIBLE
+                    btnSelectAll.visibility = View.GONE
                     btnTrash.visibility = View.GONE
                 } else {
+                    emptyContainer.visibility = View.GONE
+                    btnSelectAll.visibility = View.VISIBLE
                     updateTrashButton()
                 }
             }
         }
+    }
+
+    private fun toggleSelectAll() {
+        val selectable = rows.mapNotNull { row ->
+            (row as? CleanupRow.Item)?.takeIf { !it.isKeepHint }?.media
+        }.distinctBy { it.id }
+        val pool = selectable.ifEmpty { previewItems }
+        if (pool.isEmpty()) return
+        val allSelected = pool.all { selectedItems.containsKey(it.id) }
+        if (allSelected) {
+            selectedItems.clear()
+        } else {
+            selectedItems.clear()
+            pool.forEach { selectedItems[it.id] = it }
+        }
+        updateTrashButton()
+        recycler.adapter?.notifyDataSetChanged()
     }
 
     private fun updateTrashButton() {
@@ -229,7 +330,18 @@ class CleanupActivity : ComponentActivity() {
             val title: TextView,
             val sub: TextView,
             val cb: CheckBox
-        ) : RecyclerView.ViewHolder(row)
+        ) : RecyclerView.ViewHolder(row) {
+            var thumbReq: MediaRepo.ThumbnailRequest? = null
+        }
+
+        override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
+            if (holder is ItemVH) {
+                holder.thumbReq?.cancel()
+                holder.thumbReq = null
+                holder.thumb.tag = null
+            }
+            super.onViewRecycled(holder)
+        }
 
         override fun getItemCount(): Int = rows.size
 
@@ -254,42 +366,51 @@ class CleanupActivity : ComponentActivity() {
             val row = LinearLayout(c).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = GradientDrawable().apply {
-                    setColor(SahlUi.card(c))
-                    cornerRadius = 14 * dp
-                    setStroke((1 * dp).toInt().coerceAtLeast(1), SahlUi.line(c))
-                }
-                setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+                background = SahlUi.ripplePill(c, SahlUi.card(c), strokeColor = SahlUi.line(c), radiusDp = 14f)
+                setPaddingRelative((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
                 layoutParams = RecyclerView.LayoutParams(-1, -2).apply {
                     bottomMargin = (8 * dp).toInt()
                 }
             }
+            val thumbRadius = 10f * dp
             val thumb = ImageView(c).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 setBackgroundColor(SahlUi.thumbPlaceholder(c))
-                layoutParams = LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt())
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(v: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, v.width, v.height, thumbRadius)
+                    }
+                }
+                clipToOutline = true
+                layoutParams = LinearLayout.LayoutParams((52 * dp).toInt(), (52 * dp).toInt())
             }
             val info = LinearLayout(c).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
                     marginStart = (10 * dp).toInt()
+                    marginEnd = (6 * dp).toInt()
                 }
             }
             val title = TextView(c).apply {
                 textSize = 13.5f
-                SahlUi.applyFont(this)
+                SahlUi.applyFont(this, bold = true)
                 setTextColor(SahlUi.text(c))
                 maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             }
             val sub = TextView(c).apply {
                 textSize = 12f
                 SahlUi.applyFont(this)
                 setTextColor(SahlUi.sub(c))
                 maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, (2 * dp).toInt(), 0, 0)
             }
             info.addView(title)
             info.addView(sub)
-            val cb = CheckBox(c)
+            val cb = CheckBox(c).apply {
+                buttonTintList = ColorStateList.valueOf(SahlUi.emerald(c))
+            }
             row.addView(thumb)
             row.addView(info)
             row.addView(cb)
@@ -306,13 +427,16 @@ class CleanupActivity : ComponentActivity() {
                 val item = rowModel.media
                 holder.title.text = item.name
                 holder.sub.text = "${MediaRepo.formatBytes(item.sizeBytes)} · ${rowModel.tag}"
+                holder.sub.setTextColor(if (rowModel.isKeepHint) SahlUi.emerald(this@CleanupActivity) else SahlUi.sub(this@CleanupActivity))
+                holder.thumbReq?.cancel()
+                holder.thumbReq = null
                 holder.thumb.tag = item.id
                 val cached = MediaRepo.getCachedThumbnail(item.id)
                 if (cached != null) {
                     holder.thumb.setImageBitmap(cached)
                 } else {
                     holder.thumb.setImageBitmap(null)
-                    MediaRepo.loadThumbnailAsync(this@CleanupActivity, item) { id, bmp ->
+                    holder.thumbReq = MediaRepo.loadThumbnailAsync(this@CleanupActivity, item) { id, bmp ->
                         if (holder.thumb.tag == id && bmp != null) {
                             holder.thumb.post { if (holder.thumb.tag == id) holder.thumb.setImageBitmap(bmp) }
                         }
@@ -331,8 +455,10 @@ class CleanupActivity : ComponentActivity() {
                     val pos = holder.bindingAdapterPosition
                     if (pos == RecyclerView.NO_POSITION) return@OnClickListener
                     val current = (rows.getOrNull(pos) as? CleanupRow.Item)?.media ?: return@OnClickListener
-                    ViewerActivity.pendingItems = listOf(current)
-                    startActivity(Intent(this@CleanupActivity, ViewerActivity::class.java).putExtra("index", 0))
+                    val list = previewItems.ifEmpty { listOf(current) }
+                    val idx = list.indexOfFirst { it.id == current.id }.coerceAtLeast(0)
+                    ViewerActivity.pendingItems = list
+                    startActivity(Intent(this@CleanupActivity, ViewerActivity::class.java).putExtra("index", idx))
                 }
                 holder.thumb.setOnClickListener(openPreview)
                 holder.info.setOnClickListener(openPreview)

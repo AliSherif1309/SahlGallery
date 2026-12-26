@@ -193,4 +193,8 @@
     <string name="action_close">إغلاق</string>
     <string name="vault_lock_required">اضبط قفل الشاشة (رمز PIN أو نقش أو كلمة مرور أو بصمة) لاستخدام الخزنة الخاصة</string>
     <string name="vault_auth_required">المصادقة مطلوبة لفتح الخزنة الخاصة</string>
+    <string name="vault_restore_failed">تعذّرت الاستعادة. بقي الملف محفوظًا بأمان في الخزنة.</string>
+    <string name="vault_video_error">تعذّر تشغيل هذا الفيديو</string>
+    <string name="trash_empty_hint">تبقى الصور ومقاطع الفيديو المحذوفة هنا لمدة 30 يومًا قبل الحذف النهائي.</string>
+    <string name="cleanup_clean_hint">لم يُعثر على صور مكررة أو ضبابية أو ملفات كبيرة غير ضرورية.</string>
 </resources>
