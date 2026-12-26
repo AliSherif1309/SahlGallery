@@ -9,6 +9,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
+import android.os.CancellationSignal
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.LruCache
@@ -21,6 +22,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Future
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -486,24 +488,39 @@ object MediaRepo {
         return if (cached != null && !cached.isRecycled) cached else null
     }
 
-    fun loadThumbnailAsync(context: Context, item: MediaItem, onLoaded: (Long, Bitmap?) -> Unit) {
+    class ThumbnailRequest internal constructor(
+        private val signal: CancellationSignal,
+        private val future: Future<*>
+    ) {
+        fun cancel() {
+            try { signal.cancel() } catch (_: Exception) { }
+            future.cancel(false)
+        }
+    }
+
+    fun loadThumbnailAsync(context: Context, item: MediaItem, onLoaded: (Long, Bitmap?) -> Unit): ThumbnailRequest? {
         val cached = getCachedThumbnail(item.id)
         if (cached != null) {
             onLoaded(item.id, cached)
-            return
+            return null
         }
         val appCtx = context.applicationContext ?: context
-        thumbPool.execute {
+        val signal = CancellationSignal()
+        val future = thumbPool.submit {
+            if (signal.isCanceled) return@submit
             val bmp = try {
-                appCtx.contentResolver.loadThumbnail(item.uri, Size(256, 256), null)
+                appCtx.contentResolver.loadThumbnail(item.uri, Size(256, 256), signal)
             } catch (_: Exception) {
                 null
             }
             if (bmp != null) {
                 thumbCache.put(item.id, bmp)
             }
-            onLoaded(item.id, bmp)
+            if (!signal.isCanceled) {
+                onLoaded(item.id, bmp)
+            }
         }
+        return ThumbnailRequest(signal, future)
     }
 
     fun buildAlbums(items: List<MediaItem>): List<Album> {

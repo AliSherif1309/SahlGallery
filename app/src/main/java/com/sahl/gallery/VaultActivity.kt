@@ -36,7 +36,8 @@ import java.util.concurrent.Future
 
 class VaultActivity : Activity() {
     private lateinit var recycler: RecyclerView
-    private lateinit var emptyText: TextView
+    private lateinit var emptyContainer: LinearLayout
+    private lateinit var subtitleText: TextView
     private var unlocked = false
     private var authInProgress = false
     private var activeDialog: Dialog? = null
@@ -71,30 +72,71 @@ class VaultActivity : Activity() {
             setPadding((12 * dp).toInt(), (12 * dp).toInt(), (16 * dp).toInt(), (10 * dp).toInt())
         }
         header.addView(SahlUi.backButton(this, textPrimary) { finish() })
-        header.addView(TextView(this).apply {
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        titleCol.addView(TextView(this).apply {
             text = getString(R.string.vault_title)
             textSize = 20f
             SahlUi.applyFont(this, bold = true)
             setTextColor(textPrimary)
         })
+        subtitleText = TextView(this).apply {
+            textSize = 12f
+            SahlUi.applyFont(this)
+            setTextColor(textSecondary)
+            visibility = View.GONE
+        }
+        titleCol.addView(subtitleText)
+        header.addView(titleCol)
         root.addView(header)
 
-        emptyText = TextView(this).apply {
+        emptyContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding((32 * dp).toInt(), (48 * dp).toInt(), (32 * dp).toInt(), (48 * dp).toInt())
+        }
+        emptyContainer.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_sahl_vault)
+            setColorFilter(SahlUi.gold(this@VaultActivity))
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(SahlUi.emeraldDark(this@VaultActivity))
+                setStroke((1.5f * dp).toInt().coerceAtLeast(1), SahlUi.gold(this@VaultActivity))
+            }
+            val p = (18 * dp).toInt()
+            setPadding(p, p, p, p)
+            layoutParams = LinearLayout.LayoutParams((72 * dp).toInt(), (72 * dp).toInt()).apply {
+                bottomMargin = (14 * dp).toInt()
+            }
+        })
+        emptyContainer.addView(TextView(this).apply {
+            text = getString(R.string.vault_title)
+            textSize = 16.5f
+            SahlUi.applyFont(this, bold = true)
+            setTextColor(textPrimary)
+            gravity = Gravity.CENTER
+        })
+        emptyContainer.addView(TextView(this).apply {
             text = getString(R.string.vault_empty)
-            textSize = 15f
+            textSize = 13.5f
             SahlUi.applyFont(this)
             setTextColor(textSecondary)
             gravity = Gravity.CENTER
-            setPadding((24 * dp).toInt(), (48 * dp).toInt(), (24 * dp).toInt(), (24 * dp).toInt())
-            visibility = View.GONE
-        }
-        root.addView(emptyText)
+            setPadding(0, (6 * dp).toInt(), 0, 0)
+        })
 
         recycler = RecyclerView(this).apply {
             layoutManager = GridLayoutManager(this@VaultActivity, 3)
             visibility = View.GONE
         }
-        root.addView(recycler, LinearLayout.LayoutParams(-1, 0, 1f))
+        val listWrap = FrameLayout(this)
+        listWrap.addView(recycler, FrameLayout.LayoutParams(-1, -1))
+        listWrap.addView(emptyContainer, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+        root.addView(listWrap, LinearLayout.LayoutParams(-1, 0, 1f))
 
         setContentView(root)
         authenticate()
@@ -129,8 +171,11 @@ class VaultActivity : Activity() {
             recycler.adapter = null
             recycler.visibility = View.GONE
         }
-        if (::emptyText.isInitialized) {
-            emptyText.visibility = View.GONE
+        if (::emptyContainer.isInitialized) {
+            emptyContainer.visibility = View.GONE
+        }
+        if (::subtitleText.isInitialized) {
+            subtitleText.visibility = View.GONE
         }
     }
 
@@ -182,11 +227,14 @@ class VaultActivity : Activity() {
         files.clear()
         files.addAll(MediaRepo.listVaultFiles(this))
         if (files.isEmpty()) {
-            emptyText.visibility = View.VISIBLE
+            emptyContainer.visibility = View.VISIBLE
+            subtitleText.visibility = View.GONE
             recycler.visibility = View.GONE
             recycler.adapter = null
         } else {
-            emptyText.visibility = View.GONE
+            emptyContainer.visibility = View.GONE
+            subtitleText.text = getString(R.string.items_count, files.size)
+            subtitleText.visibility = View.VISIBLE
             recycler.visibility = View.VISIBLE
             recycler.adapter = VaultAdapter()
         }
@@ -249,7 +297,7 @@ class VaultActivity : Activity() {
                     Toast.makeText(this@VaultActivity, R.string.vault_restored, Toast.LENGTH_SHORT).show()
                     loadVault()
                 } else {
-                    Toast.makeText(this@VaultActivity, "Restore failed. File kept safely in Vault.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@VaultActivity, R.string.vault_restore_failed, Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -265,20 +313,20 @@ class VaultActivity : Activity() {
         val vv = VideoView(this).apply {
             setVideoPath(f.absolutePath)
         }
-        val statusBadge = TextView(this).apply {
-            text = "▶"
-            textSize = 28f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
+        val statusBadge = ImageView(this).apply {
+            setImageResource(R.drawable.ic_sahl_play)
+            setColorFilter(Color.WHITE)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
             visibility = View.GONE
             background = GradientDrawable().apply {
-                setColor(0x88000000.toInt())
-                cornerRadius = 24 * dp
+                shape = GradientDrawable.OVAL
+                setColor(0x99000000.toInt())
             }
-            setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
+            val p = (14 * dp).toInt()
+            setPadding(p, p, p, p)
         }
         container.addView(vv, FrameLayout.LayoutParams(-1, (360 * dp).toInt(), Gravity.CENTER))
-        container.addView(statusBadge, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        container.addView(statusBadge, FrameLayout.LayoutParams((56 * dp).toInt(), (56 * dp).toInt(), Gravity.CENTER))
 
         vv.setOnPreparedListener { mp ->
             mp.isLooping = true
@@ -286,7 +334,7 @@ class VaultActivity : Activity() {
             statusBadge.visibility = View.GONE
         }
         vv.setOnErrorListener { _, _, _ ->
-            Toast.makeText(this@VaultActivity, "Cannot play this video", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this@VaultActivity, R.string.vault_video_error, Toast.LENGTH_SHORT).show()
             true
         }
         container.setOnClickListener {
@@ -324,7 +372,7 @@ class VaultActivity : Activity() {
         inner class VH(
             val container: FrameLayout,
             val img: ImageView,
-            val videoBadge: TextView
+            val videoBadge: ImageView
         ) : RecyclerView.ViewHolder(container) {
             var loadFuture: Future<*>? = null
         }
@@ -335,25 +383,26 @@ class VaultActivity : Activity() {
             val box = FrameLayout(parent.context).apply {
                 layoutParams = ViewGroup.LayoutParams(size, size)
                 setPadding(2, 2, 2, 2)
+                foreground = SahlUi.ripplePill(parent.context, Color.TRANSPARENT, radiusDp = 2f)
             }
             val iv = ImageView(parent.context).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
-                setBackgroundColor(Color.DKGRAY)
+                setBackgroundColor(SahlUi.thumbPlaceholder(parent.context))
             }
-            val badge = TextView(parent.context).apply {
-                text = "▶"
-                textSize = 11f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.WHITE)
+            val badge = ImageView(parent.context).apply {
+                setImageResource(R.drawable.ic_sahl_play)
+                setColorFilter(Color.WHITE)
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
                 background = GradientDrawable().apply {
-                    setColor(0xAA000000.toInt())
-                    cornerRadius = 6 * dp
+                    shape = GradientDrawable.OVAL
+                    setColor(0xB8000000.toInt())
                 }
-                setPadding((6 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt())
+                val p = (5 * dp).toInt()
+                setPadding(p, p, p, p)
                 visibility = View.GONE
             }
             box.addView(iv, FrameLayout.LayoutParams(-1, -1))
-            box.addView(badge, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
+            box.addView(badge, FrameLayout.LayoutParams((24 * dp).toInt(), (24 * dp).toInt(), Gravity.BOTTOM or Gravity.END).apply {
                 val m = (6 * dp).toInt()
                 setMargins(m, m, m, m)
             })
