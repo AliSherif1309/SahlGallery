@@ -184,4 +184,13 @@
     <string name="update_progress">جارٍ التنزيل: %1$d%%</string>
     <string name="update_open_browser">يمكنك فتح صفحة الإصدار وتنزيله من هناك.</string>
     <string name="update_browser">فتح صفحة الإصدار</string>
+    <string name="items_count">%1$d عنصر</string>
+    <string name="select_all">تحديد الكل</string>
+    <string name="clear_search">مسح البحث</string>
+    <string name="empty_search">لا توجد صور أو مقاطع فيديو مطابقة</string>
+    <string name="empty_media_hint">ستظهر الصور ومقاطع الفيديو الجديدة على جهازك هنا.</string>
+    <string name="empty_search_hint">جرّب كلمة مفتاحية أو تصفية أخرى.</string>
+    <string name="action_close">إغلاق</string>
+    <string name="vault_lock_required">اضبط قفل الشاشة (رمز PIN أو نقش أو كلمة مرور أو بصمة) لاستخدام الخزنة الخاصة</string>
+    <string name="vault_auth_required">المصادقة مطلوبة لفتح الخزنة الخاصة</string>
 </resources>

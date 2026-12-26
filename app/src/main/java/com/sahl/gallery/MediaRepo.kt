@@ -21,7 +21,9 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingDeque
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 data class MediaItem(
     val id: Long,
@@ -74,7 +76,17 @@ enum class AlbumSort(val id: Int) {
 }
 
 object MediaRepo {
-    private val thumbPool = Executors.newFixedThreadPool(4)
+    // LIFO queue so newly visible thumbnails decode before stale off-screen ones during fast scrolls/scrubs
+    private val thumbQueue = object : LinkedBlockingDeque<Runnable>() {
+        override fun offer(e: Runnable): Boolean = offerFirst(e)
+    }
+    private val thumbPool = ThreadPoolExecutor(
+        4,
+        4,
+        30L,
+        TimeUnit.SECONDS,
+        thumbQueue
+    )
     private val thumbCache = object : LruCache<Long, Bitmap>(
         (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt().coerceIn(8192, 65536)
     ) {
@@ -480,9 +492,10 @@ object MediaRepo {
             onLoaded(item.id, cached)
             return
         }
+        val appCtx = context.applicationContext ?: context
         thumbPool.execute {
             val bmp = try {
-                context.contentResolver.loadThumbnail(item.uri, Size(256, 256), null)
+                appCtx.contentResolver.loadThumbnail(item.uri, Size(256, 256), null)
             } catch (_: Exception) {
                 null
             }

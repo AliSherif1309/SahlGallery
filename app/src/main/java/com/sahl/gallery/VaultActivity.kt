@@ -51,11 +51,12 @@ class VaultActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
+        SahlUi.applyEdgeToEdge(this)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
 
-        val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        val bg = if (dark) Color.parseColor("#111315") else Color.parseColor("#F5F6F5")
-        val textPrimary = if (dark) Color.WHITE else Color.parseColor("#14171A")
+        val bg = SahlUi.bg(this)
+        val textPrimary = SahlUi.text(this)
+        val textSecondary = SahlUi.sub(this)
         val dp = resources.displayMetrics.density
 
         val root = LinearLayout(this).apply {
@@ -67,19 +68,13 @@ class VaultActivity : Activity() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding((16 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt(), (12 * dp).toInt())
+            setPadding((12 * dp).toInt(), (12 * dp).toInt(), (16 * dp).toInt(), (10 * dp).toInt())
         }
-        header.addView(TextView(this).apply {
-            text = "←"
-            textSize = 22f
-            setTextColor(textPrimary)
-            setPadding((8 * dp).toInt(), (4 * dp).toInt(), (16 * dp).toInt(), (4 * dp).toInt())
-            setOnClickListener { finish() }
-        })
+        header.addView(SahlUi.backButton(this, textPrimary) { finish() })
         header.addView(TextView(this).apply {
             text = getString(R.string.vault_title)
             textSize = 20f
-            typeface = Typeface.DEFAULT_BOLD
+            SahlUi.applyFont(this, bold = true)
             setTextColor(textPrimary)
         })
         root.addView(header)
@@ -87,7 +82,8 @@ class VaultActivity : Activity() {
         emptyText = TextView(this).apply {
             text = getString(R.string.vault_empty)
             textSize = 15f
-            setTextColor(Color.GRAY)
+            SahlUi.applyFont(this)
+            setTextColor(textSecondary)
             gravity = Gravity.CENTER
             setPadding((24 * dp).toInt(), (48 * dp).toInt(), (24 * dp).toInt(), (24 * dp).toInt())
             visibility = View.GONE
@@ -147,7 +143,7 @@ class VaultActivity : Activity() {
             authInProgress = false
             Toast.makeText(
                 this,
-                "Set a device screen lock (PIN, pattern, password, or biometrics) to use Private Vault",
+                R.string.vault_lock_required,
                 Toast.LENGTH_LONG
             ).show()
             finish()
@@ -170,7 +166,7 @@ class VaultActivity : Activity() {
                 authInProgress = false
                 unlocked = false
                 hideVaultContent()
-                val msg = errString?.toString()?.takeIf { it.isNotBlank() } ?: "Authentication required to open Private Vault"
+                val msg = errString?.toString()?.takeIf { it.isNotBlank() } ?: getString(R.string.vault_auth_required)
                 Toast.makeText(this@VaultActivity, msg, Toast.LENGTH_SHORT).show()
                 finish()
             }

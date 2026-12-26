@@ -81,10 +81,12 @@ class ViewerActivity : ComponentActivity() {
     private lateinit var topBar: LinearLayout
     private lateinit var bottomBar: LinearLayout
     private lateinit var titleText: TextView
+    private lateinit var subtitleText: TextView
     private lateinit var btnFavIcon: ImageView
     private lateinit var btnFavLabel: TextView
     private lateinit var btnEdit: LinearLayout
     private var chromeVisible = true
+    private val viewerDateFormat by lazy { SimpleDateFormat("d MMM yyyy · HH:mm", Locale.getDefault()) }
     private var activeItemId: Long? = null
     private var isResumed = false
     private var pendingVaultFile: File? = null
@@ -582,12 +584,15 @@ class ViewerActivity : ComponentActivity() {
         }
         root.addView(pager, FrameLayout.LayoutParams(-1, -1))
 
-        // Top Bar
+        // Top Bar with smooth gradient scrim
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.argb(150, 0, 0, 0))
-            setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.argb(205, 0, 0, 0), Color.argb(120, 0, 0, 0), Color.TRANSPARENT)
+            )
+            setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (22 * dp).toInt())
         }
         val iconBtnSize = SahlUi.dp(this, 40f)
         val iconBtnPad = SahlUi.dp(this, 8f)
@@ -606,20 +611,32 @@ class ViewerActivity : ComponentActivity() {
             setOnClickListener { finish() }
         }
         topBar.addView(btnBack)
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
         titleText = TextView(this).apply {
             textSize = 15.5f
             SahlUi.applyFont(this, bold = true)
             setTextColor(Color.WHITE)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
-        topBar.addView(titleText)
+        subtitleText = TextView(this).apply {
+            textSize = 12f
+            SahlUi.applyFont(this, bold = false)
+            setTextColor(Color.argb(210, 235, 235, 230))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        titleCol.addView(titleText)
+        titleCol.addView(subtitleText)
+        topBar.addView(titleCol)
         val btnMore = ImageView(this).apply {
             setImageResource(R.drawable.ic_more_vert)
             setColorFilter(Color.WHITE)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            contentDescription = "More options"
+            contentDescription = getString(R.string.more_options)
             background = viewerCircleRipple()
             setPadding(iconBtnPad, iconBtnPad, iconBtnPad, iconBtnPad)
             layoutParams = LinearLayout.LayoutParams(iconBtnSize, iconBtnSize).apply {
@@ -632,12 +649,15 @@ class ViewerActivity : ComponentActivity() {
         topBar.addView(btnMore)
         root.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
-        // Bottom Bar
+        // Bottom Bar with smooth gradient scrim
         bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.argb(165, 0, 0, 0))
-            setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt())
+            background = GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(Color.argb(220, 0, 0, 0), Color.argb(135, 0, 0, 0), Color.TRANSPARENT)
+            )
+            setPadding((8 * dp).toInt(), (22 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt())
         }
         val bottomIconSz = SahlUi.dp(this, 22f)
         fun actionBtn(iconRes: Int, label: String, onClick: () -> Unit): Triple<LinearLayout, ImageView, TextView> {
@@ -715,11 +735,11 @@ class ViewerActivity : ComponentActivity() {
                 (12 * dp).toInt() + sideLeft,
                 (10 * dp).toInt() + topIns.top,
                 (12 * dp).toInt() + sideRight,
-                (10 * dp).toInt()
+                (22 * dp).toInt()
             )
             bottomBar.setPadding(
                 (8 * dp).toInt() + sideLeft,
-                (8 * dp).toInt(),
+                (22 * dp).toInt(),
                 (8 * dp).toInt() + sideRight,
                 (8 * dp).toInt() + navIns.bottom
             )
@@ -778,6 +798,14 @@ class ViewerActivity : ComponentActivity() {
     private fun updateHeader() {
         val item = currentItem() ?: return
         titleText.text = item.name
+        val posLabel = if (items.size > 1) "${pager.currentItem + 1} / ${items.size}" else ""
+        val dateLabel = if (item.dateAddedSec > 0L) viewerDateFormat.format(Date(item.dateAddedSec * 1000L)) else ""
+        val parts = ArrayList<String>(3)
+        if (posLabel.isNotEmpty()) parts.add(posLabel)
+        if (dateLabel.isNotEmpty()) parts.add(dateLabel)
+        if (item.isVideo && item.durationMs > 0L) parts.add(MediaRepo.formatDuration(item.durationMs))
+        subtitleText.text = parts.joinToString(" · ")
+        subtitleText.visibility = if (parts.isEmpty()) View.GONE else View.VISIBLE
         val isFav = favorites.contains(item.id)
         btnFavIcon.setImageResource(if (isFav) R.drawable.ic_favorite_filled else R.drawable.ic_favorite_border)
         val favColor = if (isFav) FAVORITE_GOLD else Color.WHITE
@@ -799,14 +827,18 @@ class ViewerActivity : ComponentActivity() {
 
     private fun toggleChrome() {
         chromeVisible = !chromeVisible
-        val v = if (chromeVisible) View.VISIBLE else View.GONE
-        topBar.visibility = v
-        bottomBar.visibility = v
-        activeVideoOverlays.values.forEach { it.visibility = v }
-        if (chromeVisible) {
-            topBar.alpha = 1f
-            bottomBar.alpha = 1f
-            activeVideoOverlays.values.forEach { it.alpha = 1f }
+        val targetAlpha = if (chromeVisible) 1f else 0f
+        val views = listOf<View>(topBar, bottomBar) + activeVideoOverlays.values
+        views.forEach { v ->
+            v.animate().cancel()
+            if (chromeVisible) {
+                v.visibility = View.VISIBLE
+                v.animate().alpha(targetAlpha).setDuration(180L).start()
+            } else {
+                v.animate().alpha(targetAlpha).setDuration(160L).withEndAction {
+                    if (!chromeVisible) v.visibility = View.GONE
+                }.start()
+            }
         }
     }
 
@@ -1535,14 +1567,15 @@ class ViewerActivity : ComponentActivity() {
 
                 val seekToast = TextView(ctx).apply {
                     visibility = View.GONE
-                    textSize = 16f
+                    textSize = 15.5f
                     SahlUi.applyFont(this, bold = true)
                     setTextColor(Color.WHITE)
                     background = GradientDrawable().apply {
-                        setColor(0xAA000000.toInt())
-                        cornerRadius = 16 * dp
+                        setColor(Color.argb(215, 11, 93, 75))
+                        cornerRadius = 18 * dp
+                        setStroke((1 * dp).toInt().coerceAtLeast(1), FAVORITE_GOLD)
                     }
-                    setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt())
+                    setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
                 }
                 holder.container.addView(seekToast, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
@@ -1552,6 +1585,7 @@ class ViewerActivity : ComponentActivity() {
                     setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
                     isClickable = true
                     isFocusable = true
+                    alpha = if (chromeVisible) 1f else 0f
                     visibility = if (chromeVisible) View.VISIBLE else View.GONE
                 }
                 val seekRow = LinearLayout(ctx).apply {
@@ -1772,7 +1806,6 @@ class ViewerActivity : ComponentActivity() {
                 val gd = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
                     override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
                         toggleChrome()
-                        overlay.visibility = if (chromeVisible) View.VISIBLE else View.GONE
                         return true
                     }
 
@@ -1781,9 +1814,16 @@ class ViewerActivity : ComponentActivity() {
                         val delta = if (forward) 10_000 else -10_000
                         val target = (vv.currentPosition + delta).coerceIn(0, videoDurMs.toInt())
                         vv.seekTo(target)
-                        seekToast.text = if (forward) "+10s ⏩" else "⏪ -10s"
+                        seekToast.animate().cancel()
+                        seekToast.text = if (forward) "+10s" else "-10s"
+                        seekToast.alpha = 1f
                         seekToast.visibility = View.VISIBLE
-                        handler.postDelayed({ seekToast.visibility = View.GONE }, 700L)
+                        seekToast.animate()
+                            .alpha(0f)
+                            .setStartDelay(450L)
+                            .setDuration(250L)
+                            .withEndAction { seekToast.visibility = View.GONE }
+                            .start()
                         return true
                     }
                 })
