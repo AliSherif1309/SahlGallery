@@ -1,5 +1,6 @@
 package com.sahl.gallery
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
@@ -9,7 +10,11 @@ import android.graphics.drawable.Drawable
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.animation.DecelerateInterpolator
 import android.widget.ImageView
+import android.widget.OverScroller
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 internal data class FitTransform(
     val scale: Float,
@@ -75,10 +80,67 @@ class ZoomImageView(context: Context) : ImageView(context) {
     private var initialized = false
     private var lastDrawableWidth = 0
     private var lastDrawableHeight = 0
+    private var zoomAnimator: ValueAnimator? = null
+    private val scroller = OverScroller(context)
+    private var lastFlingX = 0
+    private var lastFlingY = 0
+    private val flingRunnable = object : Runnable {
+        override fun run() {
+            if (scroller.computeScrollOffset()) {
+                val curX = scroller.currX
+                val curY = scroller.currY
+                val dx = (curX - lastFlingX).toFloat()
+                val dy = (curY - lastFlingY).toFloat()
+                lastFlingX = curX
+                lastFlingY = curY
+                imgMatrix.postTranslate(dx, dy)
+                constrainMatrix()
+                imageMatrix = imgMatrix
+                postOnAnimation(this)
+            }
+        }
+    }
 
     var onSingleTap: (() -> Unit)? = null
 
+    private fun cancelAnimations() {
+        zoomAnimator?.cancel()
+        zoomAnimator = null
+        removeCallbacks(flingRunnable)
+        if (!scroller.isFinished) scroller.forceFinished(true)
+    }
+
+    private fun animateZoomTo(targetScale: Float, focusX: Float, focusY: Float) {
+        cancelAnimations()
+        val startScale = currentScale
+        val endScale = targetScale.coerceIn(1f, 5f)
+        if (abs(endScale - startScale) < 0.01f) return
+        val startMatrix = Matrix(imgMatrix)
+        var prevScale = startScale
+        zoomAnimator = ValueAnimator.ofFloat(startScale, endScale).apply {
+            duration = 220L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                val value = anim.animatedValue as Float
+                val step = value / prevScale
+                prevScale = value
+                currentScale = value
+                imgMatrix.postScale(step, step, focusX, focusY)
+                constrainMatrix()
+                imageMatrix = imgMatrix
+            }
+            start()
+        }
+        // Keep reference unused warning away if needed
+        startMatrix.reset()
+    }
+
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+            cancelAnimations()
+            return true
+        }
+
         override fun onScale(detector: ScaleGestureDetector): Boolean {
             val factor = detector.scaleFactor
             val target = (currentScale * factor).coerceIn(1f, 5f)
@@ -99,11 +161,32 @@ class ZoomImageView(context: Context) : ImageView(context) {
 
         override fun onDoubleTap(e: MotionEvent): Boolean {
             val target = if (currentScale > 1.5f) 1f else 2.5f
-            val factor = target / currentScale
-            currentScale = target
-            imgMatrix.postScale(factor, factor, e.x, e.y)
-            constrainMatrix()
-            imageMatrix = imgMatrix
+            animateZoomTo(target, e.x, e.y)
+            return true
+        }
+
+        override fun onFling(
+            e1: MotionEvent?,
+            e2: MotionEvent,
+            velocityX: Float,
+            velocityY: Float
+        ): Boolean {
+            if (!isZoomed()) return false
+            val d = drawable ?: return false
+            imgMatrix.getValues(matrixValues)
+            val tx = matrixValues[Matrix.MTRANS_X].roundToInt()
+            val ty = matrixValues[Matrix.MTRANS_Y].roundToInt()
+            val totalScale = baseScale * currentScale
+            val contentW = d.intrinsicWidth * totalScale
+            val contentH = d.intrinsicHeight * totalScale
+            val minX = if (contentW > width) (width - contentW).roundToInt() else tx
+            val maxX = if (contentW > width) 0 else tx
+            val minY = if (contentH > height) (height - contentH).roundToInt() else ty
+            val maxY = if (contentH > height) 0 else ty
+            lastFlingX = tx
+            lastFlingY = ty
+            scroller.fling(tx, ty, velocityX.roundToInt(), velocityY.roundToInt(), minX, maxX, minY, maxY)
+            postOnAnimation(flingRunnable)
             return true
         }
     })
@@ -197,6 +280,23 @@ class ZoomImageView(context: Context) : ImageView(context) {
         imgMatrix.postTranslate(clampedX - tx, clampedY - ty)
     }
 
+    private fun canPanHorizontally(dx: Float): Boolean {
+        val d = drawable ?: return false
+        val totalScale = baseScale * currentScale
+        val contentW = d.intrinsicWidth * totalScale
+        if (contentW <= width + 1f) return false
+        imgMatrix.getValues(matrixValues)
+        val tx = matrixValues[Matrix.MTRANS_X]
+        val minX = width - contentW
+        val eps = 2f
+        return if (dx > 0f) tx < -eps else tx > minX + eps
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelAnimations()
+        super.onDetachedFromWindow()
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         scaleDetector.onTouchEvent(event)
@@ -204,6 +304,7 @@ class ZoomImageView(context: Context) : ImageView(context) {
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                cancelAnimations()
                 lastTouch.set(event.x, event.y)
                 isDragging = true
                 parent?.requestDisallowInterceptTouchEvent(isZoomed())
@@ -216,11 +317,16 @@ class ZoomImageView(context: Context) : ImageView(context) {
                 if (isDragging && !scaleDetector.isInProgress && isZoomed() && event.pointerCount == 1) {
                     val dx = event.x - lastTouch.x
                     val dy = event.y - lastTouch.y
-                    imgMatrix.postTranslate(dx, dy)
-                    constrainMatrix()
-                    imageMatrix = imgMatrix
+                    val allowParentSwipe = abs(dx) > abs(dy) && !canPanHorizontally(dx)
+                    if (allowParentSwipe) {
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                    } else {
+                        imgMatrix.postTranslate(dx, dy)
+                        constrainMatrix()
+                        imageMatrix = imgMatrix
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
                     lastTouch.set(event.x, event.y)
-                    parent?.requestDisallowInterceptTouchEvent(true)
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {

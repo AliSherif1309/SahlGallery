@@ -69,7 +69,8 @@ class SettingsActivity : Activity() {
         fun actionRow(title: String, subtitle: String, accentSub: Boolean = false, onClick: () -> Unit): LinearLayout {
             return LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(0, (14 * dp).toInt(), 0, (14 * dp).toInt())
+                background = SahlUi.ripplePill(this@SettingsActivity, android.graphics.Color.TRANSPARENT, radiusDp = 12f)
+                setPadding((8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt())
                 isClickable = true
                 isFocusable = true
                 setOnClickListener { onClick() }
@@ -95,7 +96,10 @@ class SettingsActivity : Activity() {
 
         val colRow = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, (14 * dp).toInt(), 0, (14 * dp).toInt())
+            background = SahlUi.ripplePill(this@SettingsActivity, android.graphics.Color.TRANSPARENT, radiusDp = 12f)
+            setPadding((8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt())
+            isClickable = true
+            isFocusable = true
         }
         val colTitle = TextView(this).apply {
             text = getString(R.string.setting_columns)
@@ -196,7 +200,8 @@ class SettingsActivity : Activity() {
         })
         val updateRow = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, (10 * dp).toInt(), 0, (12 * dp).toInt())
+            background = SahlUi.ripplePill(this@SettingsActivity, android.graphics.Color.TRANSPARENT, radiusDp = 12f)
+            setPadding((8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt())
             isClickable = true
             isFocusable = true
             setOnClickListener { updates.check(true) }
